@@ -17,7 +17,7 @@ jobs:
           date -u +%FT%TZ
           cat /etc/os-release
           apt-get -o APT::Update::Error-Mode=any -o Acquire::AllowInsecureRepositories=false -o Acquire::Retries=0 update
-          apt-get -y --no-install-recommends -o APT::Get::AllowUnauthenticated=false install ca-certificates python3 rsync
+          apt-get -y --no-install-recommends -o APT::Get::AllowUnauthenticated=false install ca-certificates python3 rsync gnupg dirmngr
           # Add the official sid index only inside this disposable container; do not install sid packages.
           printf "%s\n" "deb http://deb.debian.org/debian sid main" > /etc/apt/sources.list.d/validation-sid.list
           apt-get -o APT::Update::Error-Mode=any -o Acquire::AllowInsecureRepositories=false -o Acquire::Retries=0 update
@@ -68,10 +68,33 @@ jobs:
           run(["rsync", "-rz", "--contimeout=10", "--timeout=15", "--max-size=64m", "--include=sha512sums.txt", "--include=debian-keyring.pgp", "--include=debian-maintainers.pgp", "--include=debian-nonupload.pgp", "--exclude=*", remote, str(active) + "/"])
           sums = active / "sha512sums.txt"
           assert 0 < sums.stat().st_size <= 65536
-          args = [str(verifier), "--status-fd", "1"]
+          # Refresh only the already trusted primary, in an isolated temporary key store.
+          primary = "A4626CBAFF376039D2D7554497BA9CE761A0963B"
+          subkey = "AD3219669D1E8CF06CF90BC88D3628DB7EAFE30A"
+          home = pathlib.Path("gnupg").resolve()
+          home.mkdir(mode=0o700)
+          gpg = ["gpg", "--homedir", str(home), "--batch", "--no-tty", "--no-auto-key-retrieve"]
+          def capture(args, output):
+              with open(output, "wb") as f:
+                  p = subprocess.run(args, stdout=f, stderr=subprocess.PIPE, timeout=30)
+              print("EXIT", p.returncode, " ".join(args), p.stderr.decode(errors="replace")[-2000:], flush=True)
+              assert p.returncode == 0
+          trusted = ["gpg", "--homedir", str(home), "--batch", "--no-default-keyring"]
           for ring in rings:
-              args += ["--keyring", str(ring)]
-          out = run(args + ["--output", "verified-sums.txt", str(sums)])
+              trusted += ["--keyring", str(ring)]
+          capture(trusted + ["--export", primary], "trusted.pgp")
+          assert 0 < pathlib.Path("trusted.pgp").stat().st_size < 1000000
+          run(gpg + ["--import", "trusted.pgp"])
+          run(gpg + ["--keyserver", "hkps://keyring.debian.org:443", "--keyserver-options", "timeout=15", "--recv-keys", primary])
+          listing = run(gpg + ["--with-colons", "--fingerprint", "--fingerprint", "--list-keys", primary])
+          fingerprints = [line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:")]
+          assert fingerprints and fingerprints[0] == primary and subkey in fingerprints, "trusted primary/subkey mismatch"
+          # GnuPG validates key self-signatures and subkey binding on import; gpgv enforces actual signature validity below.
+          capture(gpg + ["--export", primary], "refreshed.pgp")
+          refreshed = pathlib.Path("refreshed.pgp").resolve()
+          assert 0 < refreshed.stat().st_size < 1000000
+          out = run([str(verifier), "--status-fd", "1", "--keyring", str(refreshed), "--output", "verified-sums.txt", str(sums)])
+          assert "[GNUPG:] VALIDSIG " + subkey + " " in out, "unexpected signing subkey"
           assert not any("[GNUPG:] " + flag + " " in out for flag in bad), "keyring checksum signer policy gate"
           valid = [line.split() for line in out.splitlines() if line.startswith("[GNUPG:] VALIDSIG ")]
           assert len(valid) == 1 and valid[0][-1] in team, "checksum signer not in documented current team"

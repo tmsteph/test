@@ -16,9 +16,9 @@ jobs:
           set -euo pipefail
           git init source
           git -C source remote add origin https://github.com/tmsteph/clients.git
-          git -C source fetch --depth=1 origin 8f87f213a63f63f762e76928d21923aabd892755
+          git -C source fetch --depth=1 origin fe4385940e302ba82252c80bd24b70b7e0fb58d9
           git -C source checkout --detach FETCH_HEAD
-          test "$(git -C source rev-parse HEAD)" = 8f87f213a63f63f762e76928d21923aabd892755
+          test "$(git -C source rev-parse HEAD)" = fe4385940e302ba82252c80bd24b70b7e0fb58d9
           git -C source rev-parse HEAD
       - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f
         with:

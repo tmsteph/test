@@ -7,7 +7,7 @@ permissions: {}
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 10
     container: debian:trixie-slim
     steps:
       - name: Verify official signed descriptor in disposable Debian environment
@@ -24,7 +24,7 @@ jobs:
           d="$(mktemp -d)"
           trap 'rm -rf -- "$d"' EXIT
           cd "$d"
-          timeout 260s python3 - <<'PY'
+          timeout 420s python3 - <<'PY'
           import hashlib, pathlib, subprocess, urllib.request
           def run(args):
               p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
@@ -230,5 +230,27 @@ jobs:
               print("BTS_817130_FAILED", type(exc).__name__, str(exc), flush=True)
               failures.append(817130)
           assert not failures, "failed checks: " + str(failures)
-          print("Both existing submissions validated; no package build or upstream write.", flush=True)
+          # Assess binary-build prerequisites without installing them or starting a binary build.
+          # Use only the trixie index, not sid, for dependency resolution.
+          pathlib.Path("/etc/apt/sources.list.d/validation-sid.list").unlink()
+          sim = subprocess.run(["apt-get", "-s", "--no-install-recommends", "build-dep", str(pathlib.Path(name).resolve())], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=45)
+          print("BUILD_DEP_SIMULATION_EXIT", sim.returncode, sim.stdout[-14000:], flush=True)
+          if sim.returncode == 0:
+              planned = [line for line in sim.stdout.splitlines() if line.startswith("Inst ")]
+              print("BINARY_BUILD_DEPENDENCIES_RESOLVABLE", len(planned), "planned installs; none installed", flush=True)
+          # Repack the two validated trees as separate source packages in isolated directories.
+          # These are local unsigned artifacts, never claimed as Debian-authenticated outputs.
+          for label, tree in [("1017800", "replacement-source"), ("817130", "source")]:
+              work = pathlib.Path("repack-" + label).resolve()
+              work.mkdir()
+              for sha, n, filename in rows:
+                  if ".orig.tar." in filename:
+                      shutil.copyfile(filename, work / filename)
+              shutil.copytree(tree, work / "pulseaudio-17.0+dfsg1")
+              proc = subprocess.run(["dpkg-source", "-b", "pulseaudio-17.0+dfsg1"], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90)
+              print("SOURCE_REPACK_EXIT", label, proc.returncode, proc.stdout[-5000:], flush=True)
+              assert proc.returncode == 0, "source repack failed " + label
+              dsc, = work.glob("*.dsc")
+              print("UNSIGNED_LOCAL_SOURCE_REPACK_OK", label, hashlib.sha256(dsc.read_bytes()).hexdigest(), flush=True)
+          print("Source package repack only; no binary build, install, upload or upstream write.", flush=True)
           PY

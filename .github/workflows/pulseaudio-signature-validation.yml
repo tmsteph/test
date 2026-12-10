@@ -17,14 +17,14 @@ jobs:
           date -u +%FT%TZ
           cat /etc/os-release
           apt-get -o APT::Update::Error-Mode=any -o Acquire::AllowInsecureRepositories=false -o Acquire::Retries=0 update
-          apt-get -y --no-install-recommends -o APT::Get::AllowUnauthenticated=false install ca-certificates python3
+          apt-get -y --no-install-recommends -o APT::Get::AllowUnauthenticated=false install ca-certificates python3 rsync
           # Add the official sid index only inside this disposable container; do not install sid packages.
           printf "%s\n" "deb http://deb.debian.org/debian sid main" > /etc/apt/sources.list.d/validation-sid.list
           apt-get -o APT::Update::Error-Mode=any -o Acquire::AllowInsecureRepositories=false -o Acquire::Retries=0 update
           d="$(mktemp -d)"
           trap 'rm -rf -- "$d"' EXIT
           cd "$d"
-          timeout 120s python3 - <<'PY'
+          timeout 165s python3 - <<'PY'
           import hashlib, pathlib, subprocess, urllib.request
           def run(args):
               p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
@@ -52,6 +52,38 @@ jobs:
           assert rings
           verifier = pathlib.Path("gpgv-static/usr/bin/gpgv-static").resolve()
           assert verifier.is_file()
+          # Canonical active keyring, distinct from the archive snapshot.
+          # Official delegation: https://lists.debian.org/debian-devel-announce/2026/10/msg00005.html
+          # Primary fingerprints: https://nm.debian.org/person/{noodles,gwolf,johns}/
+          team = {"419FB4B6567E6EF7DEAF80A09026108FB942BEA4", "4D14050653A402D73687049D2404C9546E145360", "A4626CBAFF376039D2D7554497BA9CE761A0963B"}
+          bad = ("EXPKEYSIG", "EXPSIG", "REVKEYSIG", "BADSIG", "ERRSIG", "NO_PUBKEY", "KEYEXPIRED")
+          active = pathlib.Path("active")
+          active.mkdir()
+          remote = "keyring.debian.org::keyrings/keyrings/"
+          run(["rsync", "--list-only", "--contimeout=10", "--timeout=15", remote])
+          run(["rsync", "-z", "--contimeout=10", "--timeout=15", "--max-size=64m", "--include=sha512sums.txt", "--include=debian-keyring.pgp", "--include=debian-maintainers.pgp", "--include=debian-nonupload.pgp", "--exclude=*", remote, str(active) + "/"])
+          sums = active / "sha512sums.txt"
+          assert 0 < sums.stat().st_size <= 65536
+          args = [str(verifier), "--status-fd", "1"]
+          for ring in rings:
+              args += ["--keyring", str(ring)]
+          out = run(args + ["--output", "verified-sums.txt", str(sums)])
+          assert not any("[GNUPG:] " + flag + " " in out for flag in bad), "keyring checksum signer policy gate"
+          valid = [line.split() for line in out.splitlines() if line.startswith("[GNUPG:] VALIDSIG ")]
+          assert len(valid) == 1 and valid[0][-1] in team, "checksum signer not in documented current team"
+          print("KEYRING_MANIFEST_SIGNER_OK", valid[0][-1], flush=True)
+          verified = {}
+          for line in pathlib.Path("verified-sums.txt").read_text().splitlines():
+              parts = line.split()
+              if len(parts) == 2 and len(parts[0]) == 128:
+                  verified[parts[1].lstrip("*").removeprefix("./")] = parts[0]
+          rings = []
+          for n in names:
+              p = active / (n + ".pgp")
+              assert 0 < p.stat().st_size <= 64000000
+              assert hashlib.sha512(p.read_bytes()).hexdigest() == verified[p.name], "active keyring checksum mismatch"
+              print("ACTIVE_KEYRING_SHA512_OK", p.name, verified[p.name], flush=True)
+              rings.append(p.resolve())
           name = "pulseaudio_17.0+dfsg1-3.dsc"
           with urllib.request.urlopen("https://deb.debian.org/debian/pool/main/p/pulseaudio/" + name, timeout=15) as r:
               raw = r.read(65537)
@@ -64,7 +96,7 @@ jobs:
               args += ["--keyring", str(ring)]
           out = run(args + [name])
           assert "[GNUPG:] VALIDSIG 406220C8B8552802378CCE411F5C7A8B45564314 " in out
-          bad = ("EXPKEYSIG", "EXPSIG", "REVKEYSIG", "BADSIG", "ERRSIG", "NO_PUBKEY")
+          bad = ("EXPKEYSIG", "EXPSIG", "REVKEYSIG", "BADSIG", "ERRSIG", "NO_PUBKEY", "KEYEXPIRED")
           assert not any("[GNUPG:] " + flag + " " in out for flag in bad), "signature policy gate: expired/revoked/invalid signer"
           print("DSC_SIGNATURE_VERIFIED_NO_EXPIRY_OR_REVOCATION", flush=True)
           print("Diagnostic only: no package source extraction, patch application, upstream write, server changes or persistent trust changes.", flush=True)

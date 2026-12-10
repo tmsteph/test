@@ -108,8 +108,15 @@ jobs:
           for n in names:
               p = active / (n + ".pgp")
               assert 0 < p.stat().st_size <= 64000000
-              assert hashlib.sha512(p.read_bytes()).hexdigest() == verified[p.name], "active keyring checksum mismatch"
-              print("ACTIVE_KEYRING_SHA512_OK", p.name, verified[p.name], flush=True)
+              # The signed manifest is rooted at the rsync module, not necessarily the keyrings subdirectory.
+              # Check only exact signed names, and require all matching entries to agree with the downloaded bytes.
+              aliases = [p.name, "keyrings/" + p.name, n + ".gpg", "keyrings/" + n + ".gpg"]
+              expected = [verified[k] for k in aliases if k in verified]
+              print("SIGNED_MANIFEST_PATHS", sorted(verified), flush=True)
+              assert expected, "no exact signed checksum for " + p.name
+              actual = hashlib.sha512(p.read_bytes()).hexdigest()
+              assert all(actual == h for h in expected), "active keyring checksum mismatch"
+              print("ACTIVE_KEYRING_SHA512_OK", p.name, actual, flush=True)
               rings.append(p.resolve())
           name = "pulseaudio_17.0+dfsg1-3.dsc"
           with urllib.request.urlopen("https://deb.debian.org/debian/pool/main/p/pulseaudio/" + name, timeout=15) as r:

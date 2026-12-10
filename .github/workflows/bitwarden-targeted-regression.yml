@@ -1,4 +1,4 @@
-name: Bitwarden exact-head targeted regression
+name: Bitwarden exact-head plus isolated mock correction
 on:
   push:
     branches: [upstream/bitwarden-targeted-regression]
@@ -30,6 +30,21 @@ jobs:
           node --version
           npm --version
           npm ci
+      - name: Correct synchronous test double in disposable checkout only
+        working-directory: source
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("apps/browser/src/autofill/services/autofill-overlay-content.service.spec.ts")
+          s = p.read_text()
+          old = '.spyOn(autofillOverlayContentService as any, "getFormFieldData")\n          .mockResolvedValue(formFieldData);'
+          new = old.replace("mockResolvedValue", "mockReturnValue")
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new))
+          PY
+          git diff --check
+          git diff --stat
+          git diff -- apps/browser/src/autofill/services/autofill-overlay-content.service.spec.ts
       - name: Run targeted browser regression spec
         working-directory: source
         run: npm test -- --runInBand --runTestsByPath apps/browser/src/autofill/services/autofill-overlay-content.service.spec.ts

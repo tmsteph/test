@@ -150,22 +150,22 @@ jobs:
               assert len(b) == int(n) and hashlib.sha256(b).hexdigest() == sha
               pathlib.Path(filename).write_bytes(b)
               print("ARCHIVE_SHA256_OK", sha, filename, flush=True)
-          # Require the independent clean gpgv gate above and dpkg-source strong checksums.
-          # Supply the verified keyrings to dpkg-source where the installed version supports it.
-          helptext = run(["dpkg-source", "--help"])
-          if "--signer-certs" in helptext:
-              certs = pathlib.Path("verified-signers.pgp")
-              certs.write_bytes(b"".join(ring.read_bytes() for ring in rings))
-              run(["dpkg-source", "--signer-certs", str(certs.resolve()), "--require-valid-signature", "--require-strong-checksums", "-x", name, "source"])
-          else:
-              # dpkg-source's GnuPG default keyring is isolated; never disable signature verification.
-              source_home = pathlib.Path("source-gnupg").resolve()
-              source_home.mkdir(mode=0o700)
-              for ring in rings:
-                  run(["gpg", "--homedir", str(source_home), "--batch", "--import", str(ring)])
-              import os
-              os.environ["GNUPGHOME"] = str(source_home)
-              run(["dpkg-source", "--require-valid-signature", "--require-strong-checksums", "-x", name, "source"])
+          # This trixie dpkg reads Debian's official keyring paths; no full-keyring import.
+          # Copy only the already authenticated public rings inside this disposable container.
+          # Keep both independent gpgv and dpkg-source strict signature/checksum gates.
+          import os, shutil
+          system_ring_dir = pathlib.Path("/usr/share/keyrings")
+          for ring in rings:
+              for suffix in (".gpg", ".pgp"):
+                  target = system_ring_dir / (ring.stem + suffix)
+                  if target.is_symlink():
+                      target.unlink()
+                  shutil.copyfile(ring, target)
+                  assert hashlib.sha512(target.read_bytes()).digest() == hashlib.sha512(ring.read_bytes()).digest()
+          source_home = pathlib.Path("source-gnupg").resolve()
+          source_home.mkdir(mode=0o700)
+          os.environ["GNUPGHOME"] = str(source_home)
+          run(["dpkg-source", "--require-valid-signature", "--require-strong-checksums", "-x", name, "source"])
           print("AUTHENTICATED_PACKAGE_EXTRACTED", flush=True)
           b = get("https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=763139;mbox=yes;msg=8", 262144)
           mail = email.message_from_bytes(b, policy=email.policy.default)

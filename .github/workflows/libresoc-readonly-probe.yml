@@ -1,25 +1,40 @@
-name: Libre-SOC read-only source probe
+name: Libre-SOC historical archive verification
 on:
   push:
     branches: [upstream/libresoc-readonly-probe]
     paths: [.github/workflows/libresoc-readonly-probe.yml]
 permissions: {}
 jobs:
-  probe:
+  inspect:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 4
     steps:
-      - name: Read official remote and shallow clone
+      - name: Verify published historical source and list archive contents
         shell: bash
         run: |
           set -euo pipefail
-          export GIT_TERMINAL_PROMPT=0
-          url=https://git.libre-riscv.org/git/ieee754fpu.git
-          timeout 45 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 ls-remote --symref "$url" HEAD
-          dest="$(mktemp -d)"
-          trap 'rm -rf "$dest"' EXIT
-          timeout 90 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 clone --depth 1 --no-tags "$url" "$dest/source"
-          git -C "$dest/source" rev-parse HEAD
-          git -C "$dest/source" ls-tree --name-only HEAD
-          git -C "$dest/source" log -1 --format='%h %cs %s'
-          git -C "$dest/source" ls-files | grep -Ei '(^|/)(contribut|readme|test|setup|pyproject|license)' | sed -n '1,45p' || true
+          python3 - <<'PY'
+          import hashlib, io, json, tarfile, urllib.request, urllib.parse
+          expected = "898d0c193544b59021ac9552012dd294a0725cc74f9aff763f5554c49ddf997c"
+          with urllib.request.urlopen("https://pypi.org/pypi/libresoc-ieee754fpu/0.0.1/json", timeout=25) as response:
+              meta = json.load(response)
+          candidates = [f for f in meta["urls"] if f["packagetype"] == "sdist" and f["digests"]["sha256"] == expected]
+          assert len(candidates) == 1
+          f = candidates[0]
+          assert urllib.parse.urlsplit(f["url"]).hostname == "files.pythonhosted.org"
+          with urllib.request.urlopen(f["url"], timeout=45) as response:
+              assert urllib.parse.urlsplit(response.url).hostname == "files.pythonhosted.org"
+              data = response.read(16 * 1024 * 1024 + 1)
+          assert len(data) <= 16 * 1024 * 1024
+          assert hashlib.sha256(data).hexdigest() == expected
+          print("SHA256 verified:", expected, "bytes:", len(data), "uploaded:", f["upload_time_iso_8601"])
+          with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+              members = archive.getmembers()
+              print("Archive entries:", len(members))
+              names = [m.name for m in members if m.isfile()]
+              print("Python files:", sum(n.endswith(".py") for n in names))
+              print("Test-like paths:", sum("test" in n.lower() and n.endswith(".py") for n in names))
+              for name in [n for n in names if any(x in n.lower() for x in ("readme", "license", "setup.py", "test", "pkg-info"))][:35]:
+                  print(repr(name))
+          print("Historical archive only; no extraction, source execution, tests or current upstream HEAD claim.")
+          PY

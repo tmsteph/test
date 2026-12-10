@@ -1,4 +1,4 @@
-name: Bitwarden exact-head plus isolated mock correction
+name: Bitwarden exact-head regression
 on:
   push:
     branches: [upstream/bitwarden-targeted-regression]
@@ -16,9 +16,9 @@ jobs:
           set -euo pipefail
           git init source
           git -C source remote add origin https://github.com/tmsteph/clients.git
-          git -C source fetch --depth=1 origin fe4385940e302ba82252c80bd24b70b7e0fb58d9
+          git -C source fetch --depth=1 origin 914d8a686633b3dca20dd5b5ca726ed5e8deec53
           git -C source checkout --detach FETCH_HEAD
-          test "$(git -C source rev-parse HEAD)" = fe4385940e302ba82252c80bd24b70b7e0fb58d9
+          test "$(git -C source rev-parse HEAD)" = 914d8a686633b3dca20dd5b5ca726ed5e8deec53
           git -C source rev-parse HEAD
       - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f
         with:
@@ -30,21 +30,6 @@ jobs:
           node --version
           npm --version
           npm ci
-      - name: Correct synchronous test double in disposable checkout only
-        working-directory: source
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path("apps/browser/src/autofill/services/autofill-overlay-content.service.spec.ts")
-          s = p.read_text()
-          old = '.spyOn(autofillOverlayContentService as any, "getFormFieldData")\n          .mockResolvedValue(formFieldData);'
-          new = old.replace("mockResolvedValue", "mockReturnValue")
-          assert s.count(old) == 1
-          p.write_text(s.replace(old, new))
-          PY
-          git diff --check
-          git diff --stat
-          git diff -- apps/browser/src/autofill/services/autofill-overlay-content.service.spec.ts
       - name: Run targeted browser regression spec
         working-directory: source
         run: npm test -- --runInBand --runTestsByPath apps/browser/src/autofill/services/autofill-overlay-content.service.spec.ts

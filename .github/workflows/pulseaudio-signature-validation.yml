@@ -196,9 +196,11 @@ jobs:
           result = subprocess.run(["git", "apply", str(patch)], cwd="source", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=25)
           assert result.returncode == 0, result.stdout
           after = completion.read_bytes()
-          assert after == before.split(b"\\n", 1)[1], "unexpected change beyond removal of shebang"
+          # The original BTS message explicitly describes removal of the following blank line too.
+          assert before.startswith(b"#!/bin/bash\n\n"), "unexpected original prefix"
+          assert after == before[len(b"#!/bin/bash\n\n"):], "unexpected change beyond shebang and following blank line"
           run(["bash", "-n", str(completion)])
-          print("SHEBANG_ONLY_REMOVAL_AND_BASH_SYNTAX_OK", flush=True)
+          print("SHEBANG_AND_BLANK_LINE_ONLY_REMOVAL_AND_BASH_SYNTAX_OK", flush=True)
 
           print("Dry run only; no build, upstream write, server changes or persistent trust changes.", flush=True)
           PY

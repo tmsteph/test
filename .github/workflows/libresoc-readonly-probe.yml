@@ -1,0 +1,25 @@
+name: Libre-SOC read-only source probe
+on:
+  push:
+    branches: [upstream/libresoc-readonly-probe]
+    paths: [.github/workflows/libresoc-readonly-probe.yml]
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read official remote and shallow clone
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          url=https://git.libre-riscv.org/git/ieee754fpu.git
+          timeout 45 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 ls-remote --symref "$url" HEAD
+          dest="$(mktemp -d)"
+          trap 'rm -rf "$dest"' EXIT
+          timeout 90 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 clone --depth 1 --no-tags "$url" "$dest/source"
+          git -C "$dest/source" rev-parse HEAD
+          git -C "$dest/source" ls-tree --name-only HEAD
+          git -C "$dest/source" log -1 --format='%h %cs %s'
+          git -C "$dest/source" ls-files | grep -Ei '(^|/)(contribut|readme|test|setup|pyproject|license)' | sed -n '1,45p' || true

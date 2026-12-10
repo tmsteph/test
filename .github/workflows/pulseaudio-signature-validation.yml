@@ -1,0 +1,66 @@
+name: PulseAudio source signature validation
+on:
+  push:
+    branches: [upstream/pulseaudio-signature-validation]
+    paths: [.github/workflows/pulseaudio-signature-validation.yml]
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    container: debian:trixie-slim
+    steps:
+      - name: Verify official signed descriptor in disposable Debian environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          date -u +%FT%TZ
+          cat /etc/os-release
+          apt-get -o APT::Update::Error-Mode=any -o Acquire::AllowInsecureRepositories=false -o Acquire::Retries=0 update
+          apt-get -y --no-install-recommends -o APT::Get::AllowUnauthenticated=false install ca-certificates python3
+          d="$(mktemp -d)"
+          trap 'rm -rf -- "$d"' EXIT
+          cd "$d"
+          timeout 120s python3 - <<'PY'
+          import hashlib, pathlib, subprocess, urllib.request
+          def run(args):
+              p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+              print("EXIT", p.returncode, " ".join(args), p.stdout[-4000:], flush=True)
+              if p.returncode:
+                  raise SystemExit("gate failed: " + args[0])
+              return p.stdout
+          for package, limit in [("debian-keyring", 64000000), ("gpgv-static", 5000000)]:
+              policy = run(["apt-cache", "policy", package])
+              version = next(x.split(":", 1)[1].strip() for x in policy.splitlines() if x.strip().startswith("Candidate:"))
+              assert version != "(none)"
+              spec = package + "=" + version
+              meta = run(["apt-cache", "show", spec]).split("\n\n")[0]
+              fields = dict(x.split(": ", 1) for x in meta.splitlines() if ": " in x and not x.startswith(" "))
+              size = int(fields["Size"])
+              assert 0 < size <= limit
+              run(["apt-get", "-o", "APT::Get::AllowUnauthenticated=false", "-o", "Acquire::AllowInsecureRepositories=false", "-o", "Acquire::AllowDowngradeToInsecureRepositories=false", "-o", "Acquire::Retries=0", "-o", "Acquire::http::Timeout=15", "download", spec])
+              deb, = pathlib.Path(".").glob(package + "_*.deb")
+              assert deb.stat().st_size == size
+              assert hashlib.sha256(deb.read_bytes()).hexdigest() == fields["SHA256"]
+              print("PACKAGE_SHA256_OK", package, version, fields["SHA256"], flush=True)
+              run(["dpkg-deb", "-x", str(deb), package])
+          root = pathlib.Path("debian-keyring/usr/share/keyrings")
+          names = ["debian-keyring", "debian-maintainers", "debian-nonupload"]
+          rings = [p.resolve() for p in root.iterdir() if p.stem in names and p.suffix in (".pgp", ".gpg") and p.is_file()]
+          assert rings
+          verifier = pathlib.Path("gpgv-static/usr/bin/gpgv-static").resolve()
+          assert verifier.is_file()
+          name = "pulseaudio_17.0+dfsg1-3.dsc"
+          with urllib.request.urlopen("https://deb.debian.org/debian/pool/main/p/pulseaudio/" + name, timeout=15) as r:
+              raw = r.read(65537)
+              assert r.status == 200 and 0 < len(raw) <= 65536
+          pathlib.Path(name).write_bytes(raw)
+          print("DESCRIPTOR_SHA256", hashlib.sha256(raw).hexdigest(), flush=True)
+          args = [str(verifier), "--status-fd", "1"]
+          for ring in rings:
+              args += ["--keyring", str(ring)]
+          out = run(args + [name])
+          assert "[GNUPG:] VALIDSIG " in out
+          print("DSC_SIGNATURE_VERIFIED", flush=True)
+          print("Diagnostic only: no package source extraction, patch application, upstream write, server changes or persistent trust changes.", flush=True)
+          PY

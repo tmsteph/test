@@ -188,5 +188,17 @@ jobs:
           patch.write_bytes(fixed)
           assert check(patch) == 0, "corrected patch failed full source check"
           print("FULL_AUTHENTICATED_SOURCE_PATCH_CHECK_OK", flush=True)
+          # Validate actual application and shell syntax without executing the completion.
+          completion = pathlib.Path("source/shell-completion/bash/pactl")
+          before = completion.read_bytes()
+          assert before.startswith(b"#!"), "expected original shebang"
+          run(["bash", "-n", str(completion)])
+          result = subprocess.run(["git", "apply", str(patch)], cwd="source", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=25)
+          assert result.returncode == 0, result.stdout
+          after = completion.read_bytes()
+          assert after == before.split(b"\\n", 1)[1], "unexpected change beyond removal of shebang"
+          run(["bash", "-n", str(completion)])
+          print("SHEBANG_ONLY_REMOVAL_AND_BASH_SYNTAX_OK", flush=True)
+
           print("Dry run only; no build, upstream write, server changes or persistent trust changes.", flush=True)
           PY

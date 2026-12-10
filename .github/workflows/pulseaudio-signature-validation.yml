@@ -60,8 +60,12 @@ jobs:
           active = pathlib.Path("active")
           active.mkdir()
           remote = "keyring.debian.org::keyrings/keyrings/"
-          run(["rsync", "--list-only", "--contimeout=10", "--timeout=15", remote])
-          run(["rsync", "-z", "--contimeout=10", "--timeout=15", "--max-size=64m", "--include=sha512sums.txt", "--include=debian-keyring.pgp", "--include=debian-maintainers.pgp", "--include=debian-nonupload.pgp", "--exclude=*", remote, str(active) + "/"])
+          listing = run(["rsync", "--list-only", "--contimeout=10", "--timeout=15", remote])
+          root_listing = run(["rsync", "--list-only", "--contimeout=10", "--timeout=15", "keyring.debian.org::keyrings/"])
+          manifest_root = remote if "sha512sums.txt" in listing else "keyring.debian.org::keyrings/"
+          assert "sha512sums.txt" in listing or "sha512sums.txt" in root_listing, "signed manifest not listed"
+          run(["rsync", "--contimeout=10", "--timeout=15", "--max-size=64k", manifest_root + "sha512sums.txt", str(active) + "/"])
+          run(["rsync", "-rz", "--contimeout=10", "--timeout=15", "--max-size=64m", "--include=sha512sums.txt", "--include=debian-keyring.pgp", "--include=debian-maintainers.pgp", "--include=debian-nonupload.pgp", "--exclude=*", remote, str(active) + "/"])
           sums = active / "sha512sums.txt"
           assert 0 < sums.stat().st_size <= 65536
           args = [str(verifier), "--status-fd", "1"]

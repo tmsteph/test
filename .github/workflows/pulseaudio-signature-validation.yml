@@ -7,7 +7,7 @@ permissions: {}
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 7
     container: debian:trixie-slim
     steps:
       - name: Verify official signed descriptor in disposable Debian environment
@@ -17,14 +17,14 @@ jobs:
           date -u +%FT%TZ
           cat /etc/os-release
           apt-get -o APT::Update::Error-Mode=any -o Acquire::AllowInsecureRepositories=false -o Acquire::Retries=0 update
-          apt-get -y --no-install-recommends -o APT::Get::AllowUnauthenticated=false install ca-certificates python3 rsync gnupg dirmngr
+          apt-get -y --no-install-recommends -o APT::Get::AllowUnauthenticated=false install ca-certificates python3 rsync gnupg dirmngr git dpkg-dev xz-utils
           # Add the official sid index only inside this disposable container; do not install sid packages.
           printf "%s\n" "deb http://deb.debian.org/debian sid main" > /etc/apt/sources.list.d/validation-sid.list
           apt-get -o APT::Update::Error-Mode=any -o Acquire::AllowInsecureRepositories=false -o Acquire::Retries=0 update
           d="$(mktemp -d)"
           trap 'rm -rf -- "$d"' EXIT
           cd "$d"
-          timeout 165s python3 - <<'PY'
+          timeout 260s python3 - <<'PY'
           import hashlib, pathlib, subprocess, urllib.request
           def run(args):
               p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
@@ -133,5 +133,60 @@ jobs:
           bad = ("EXPKEYSIG", "EXPSIG", "REVKEYSIG", "BADSIG", "ERRSIG", "NO_PUBKEY", "KEYEXPIRED")
           assert not any("[GNUPG:] " + flag + " " in out for flag in bad), "signature policy gate: expired/revoked/invalid signer"
           print("DSC_SIGNATURE_VERIFIED_NO_EXPIRY_OR_REVOCATION", flush=True)
-          print("Diagnostic only: no package source extraction, patch application, upstream write, server changes or persistent trust changes.", flush=True)
+          # Verify exact source components against authenticated descriptor before extraction.
+          import re, email, email.policy
+          section = re.search(r"^Checksums-Sha256:\s*\n((?: [^\n]+\n)+)", raw.decode(), re.M)
+          assert section
+          rows = [line.split() for line in section.group(1).splitlines()]
+          assert 0 < len(rows) <= 4 and sum(int(n) for _, n, _ in rows) < 30000000
+          def get(url, limit):
+              with urllib.request.urlopen(url, timeout=20) as r:
+                  b = r.read(limit + 1)
+                  assert r.status == 200 and 0 < len(b) <= limit
+                  return b
+          for sha, n, filename in rows:
+              assert re.fullmatch(r"pulseaudio_[A-Za-z0-9.+~-]+\.tar\.(?:xz|gz|bz2|zst)", filename)
+              b = get("https://deb.debian.org/debian/pool/main/p/pulseaudio/" + filename, int(n))
+              assert len(b) == int(n) and hashlib.sha256(b).hexdigest() == sha
+              pathlib.Path(filename).write_bytes(b)
+              print("ARCHIVE_SHA256_OK", sha, filename, flush=True)
+          # Require the independent clean gpgv gate above and dpkg-source strong checksums.
+          # Supply the verified keyrings to dpkg-source where the installed version supports it.
+          helptext = run(["dpkg-source", "--help"])
+          if "--signer-certs" in helptext:
+              certs = pathlib.Path("verified-signers.pgp")
+              certs.write_bytes(b"".join(ring.read_bytes() for ring in rings))
+              run(["dpkg-source", "--signer-certs", str(certs.resolve()), "--require-valid-signature", "--require-strong-checksums", "-x", name, "source"])
+          else:
+              # dpkg-source's GnuPG default keyring is isolated; never disable signature verification.
+              source_home = pathlib.Path("source-gnupg").resolve()
+              source_home.mkdir(mode=0o700)
+              for ring in rings:
+                  run(["gpg", "--homedir", str(source_home), "--batch", "--import", str(ring)])
+              import os
+              os.environ["GNUPGHOME"] = str(source_home)
+              run(["dpkg-source", "--require-valid-signature", "--require-strong-checksums", "-x", name, "source"])
+          print("AUTHENTICATED_PACKAGE_EXTRACTED", flush=True)
+          b = get("https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=763139;mbox=yes;msg=8", 262144)
+          mail = email.message_from_bytes(b, policy=email.policy.default)
+          matches = [p.get_payload(decode=True) for p in mail.walk() if p.get_filename() and p.get_filename().endswith(".patch")]
+          original_sha = "309755f2e624a4c30d073a5189fbf58e5a6dd882b658e99037443c1ecc50f5dc"
+          original = next(p for p in matches if hashlib.sha256(p).hexdigest() == original_sha)
+          print("ORIGINAL_ATTACHMENT_SHA256_OK", original_sha, flush=True)
+          patch = pathlib.Path("original.patch").resolve()
+          patch.write_bytes(original)
+          def check(p):
+              result = subprocess.run(["git", "apply", "--check", str(p)], cwd="source", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=25)
+              print("PATCH_CHECK_RESULT", p.name, result.returncode, result.stdout[-3000:], flush=True)
+              return result.returncode
+          assert check(patch) != 0, "original defect not reproduced"
+          old, new = bytes([92,92,110]), bytes([92,110])
+          assert original.count(old) == 1
+          fixed = original.replace(old,new,1)
+          assert hashlib.sha256(fixed).hexdigest() == "b2646a7e0861b2e1c9b19837fc58ae4b99bba14056fe3b925d3a162a50ea5193"
+          patch = pathlib.Path("corrected.patch").resolve()
+          patch.write_bytes(fixed)
+          assert check(patch) == 0, "corrected patch failed full source check"
+          print("FULL_AUTHENTICATED_SOURCE_PATCH_CHECK_OK", flush=True)
+          print("Dry run only; no build, upstream write, server changes or persistent trust changes.", flush=True)
           PY

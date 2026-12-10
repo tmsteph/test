@@ -167,40 +167,68 @@ jobs:
           os.environ["GNUPGHOME"] = str(source_home)
           run(["dpkg-source", "--require-valid-signature", "--require-strong-checksums", "-x", name, "source"])
           print("AUTHENTICATED_PACKAGE_EXTRACTED", flush=True)
-          b = get("https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=763139;mbox=yes;msg=8", 262144)
-          mail = email.message_from_bytes(b, policy=email.policy.default)
-          matches = [p.get_payload(decode=True) for p in mail.walk() if p.get_filename() and p.get_filename().endswith(".patch")]
-          original_sha = "309755f2e624a4c30d073a5189fbf58e5a6dd882b658e99037443c1ecc50f5dc"
-          original = next(p for p in matches if hashlib.sha256(p).hexdigest() == original_sha)
-          print("ORIGINAL_ATTACHMENT_SHA256_OK", original_sha, flush=True)
-          patch = pathlib.Path("original.patch").resolve()
-          patch.write_bytes(original)
-          def check(p):
-              result = subprocess.run(["git", "apply", "--check", str(p)], cwd="source", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=25)
-              print("PATCH_CHECK_RESULT", p.name, result.returncode, result.stdout[-3000:], flush=True)
-              return result.returncode
-          assert check(patch) != 0, "original defect not reproduced"
-          old, new = bytes([92,92,110]), bytes([92,110])
-          assert original.count(old) == 1
-          fixed = original.replace(old,new,1)
-          assert hashlib.sha256(fixed).hexdigest() == "b2646a7e0861b2e1c9b19837fc58ae4b99bba14056fe3b925d3a162a50ea5193"
-          patch = pathlib.Path("corrected.patch").resolve()
-          patch.write_bytes(fixed)
-          assert check(patch) == 0, "corrected patch failed full source check"
-          print("FULL_AUTHENTICATED_SOURCE_PATCH_CHECK_OK", flush=True)
-          # Validate actual application and shell syntax without executing the completion.
-          completion = pathlib.Path("source/shell-completion/bash/pactl")
-          before = completion.read_bytes()
-          assert before.startswith(b"#!"), "expected original shebang"
-          run(["bash", "-n", str(completion)])
-          result = subprocess.run(["git", "apply", str(patch)], cwd="source", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=25)
-          assert result.returncode == 0, result.stdout
-          after = completion.read_bytes()
-          # The original BTS message explicitly describes removal of the following blank line too.
-          assert before.startswith(b"#!/bin/bash\n\n"), "unexpected original prefix"
-          assert after == before[len(b"#!/bin/bash\n\n"):], "unexpected change beyond shebang and following blank line"
-          run(["bash", "-n", str(completion)])
-          print("SHEBANG_AND_BLANK_LINE_ONLY_REMOVAL_AND_BASH_SYNTAX_OK", flush=True)
-
-          print("Dry run only; no build, upstream write, server changes or persistent trust changes.", flush=True)
+          # Independently test existing BTS submissions against authenticated source.
+          def message(bug, msg):
+              rawmail = get(f"https://bugs.debian.org/cgi-bin/bugreport.cgi?bug={bug};mbox=yes;msg={msg}", 262144)
+              return email.message_from_bytes(rawmail, policy=email.policy.default)
+          def cmd(args, cwd):
+              p = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+              print("EXIT", p.returncode, " ".join(args), p.stdout[-4000:], flush=True)
+              return p
+          failures = []
+          try:
+              mail = message(1017800, 10)
+              matches = [p.get_payload(decode=True) for p in mail.walk() if p.get_filename() == "disable-autospawn.patch"]
+              assert len(matches) == 1
+              replacement = matches[0]
+              print("BTS_1017800_ATTACHMENT_SHA256", hashlib.sha256(replacement).hexdigest(), flush=True)
+              # Original patched tree remains untouched. Fresh authenticated extraction without patch series.
+              run(["dpkg-source", "--require-valid-signature", "--require-strong-checksums", "--skip-patches", "-x", name, "replacement-source"])
+              src = pathlib.Path("replacement-source").resolve()
+              q = src / "debian/patches/disable-autospawn.patch"
+              assert q.is_file()
+              orig = q.read_bytes()
+              assert orig != replacement
+              q.write_bytes(replacement)
+              assert cmd(["dpkg-source", "--before-build", "."], src).returncode == 0, "replacement quilt series did not apply"
+              original_src = pathlib.Path("source")
+              import difflib
+              c = "src/pulse/client-conf.c"
+              template = "src/pulse/client.conf.in"
+              assert (src/c).read_bytes() == (original_src/c).read_bytes(), "runtime client default changed"
+              before = (original_src/template).read_bytes()
+              after = (src/template).read_bytes()
+              assert before.count(b"; autospawn = yes") == 1
+              assert after == before.replace(b"; autospawn = yes", b"; autospawn = no", 1)
+              print("BTS_1017800_FULL_REPLACEMENT_SERIES_AND_EXACT_TEMPLATE_DELTA_OK", flush=True)
+          except Exception as exc:
+              print("BTS_1017800_FAILED", type(exc).__name__, str(exc), flush=True)
+              failures.append(1017800)
+          try:
+              mail = message(817130, 20)
+              parts = [p.get_payload(decode=True) for p in mail.walk() if p.get_content_type() == "text/plain" and not p.is_multipart()]
+              matches = [p for p in parts if b"diff --git a/debian/README.Debian" in p]
+              assert len(matches) == 1
+              data = matches[0]
+              start = data.index(b"diff --git a/debian/README.Debian")
+              diff = data[start:]
+              # Email signature is outside the actual patch; git apply handles the trailing footer.
+              patch = pathlib.Path("817130-original.patch").resolve()
+              patch.write_bytes(diff)
+              print("BTS_817130_INLINE_DIFF_SHA256", hashlib.sha256(diff).hexdigest(), flush=True)
+              src = pathlib.Path("source").resolve()
+              p = src / "debian/README.Debian"
+              before = p.read_bytes()
+              assert cmd(["git", "apply", "--check", str(patch)], src).returncode == 0
+              assert cmd(["git", "apply", str(patch)], src).returncode == 0
+              after = p.read_bytes()
+              assert b"/etc/default/pulseaudio" in before and b"/etc/default/pulseaudio" not in after
+              assert b"/etc/pulse/client.conf (or create ~/.pulse/client.conf)" in after
+              assert b'"autospawn = no" is present and uncommented.' in after
+              print("BTS_817130_FULL_AUTHENTICATED_SOURCE_DOC_PATCH_OK", flush=True)
+          except Exception as exc:
+              print("BTS_817130_FAILED", type(exc).__name__, str(exc), flush=True)
+              failures.append(817130)
+          assert not failures, "failed checks: " + str(failures)
+          print("Both existing submissions validated; no package build or upstream write.", flush=True)
           PY

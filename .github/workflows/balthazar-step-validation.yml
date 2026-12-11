@@ -1,0 +1,40 @@
+name: Balthazar pinned STEP import
+on:
+  push:
+    branches: [upstream/balthazar-step-validation]
+    paths: ['.github/workflows/balthazar-step-validation.yml']
+permissions: {}
+jobs:
+  import:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Verify pinned public fixtures and import solids
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python3 -m venv step-venv
+          step-venv/bin/python -m pip install --disable-pip-version-check --no-cache-dir 'cadquery==2.6.1'
+          base=https://raw.githubusercontent.com/balthazar-space/Case-design/b904a623aa039f59dbe0ed64c00241fd47f07db5/v0.3
+          curl --fail --silent --show-error --location --max-time 90 "$base/Cut.STEP" -o Cut.STEP
+          curl --fail --silent --show-error --location --max-time 90 "$base/compact.STEP" -o compact.STEP
+          test "$(git hash-object Cut.STEP)" = 5c7d68ae9a91d7df645ed2a9ce3c7a945f49dae4
+          test "$(git hash-object compact.STEP)" = c1bbbadec2460fdb62f4d916976d6d7714acb31b
+          sha256sum Cut.STEP compact.STEP
+          step-venv/bin/python - <<'PY'
+          import cadquery as cq
+          import math
+          print("CadQuery", cq.__version__)
+          for name in ("Cut.STEP", "compact.STEP"):
+              result = cq.importers.importStep(name)
+              solids = result.solids().vals()
+              assert solids, f"{name}: no solids"
+              print(name, "solids", len(solids))
+              for i, solid in enumerate(solids):
+                  bounds = solid.BoundingBox()
+                  volume = solid.Volume()
+                  valid = solid.isValid()
+                  print(i, "valid", valid, "volume_mm3", volume, "bounds_mm", bounds.xlen, bounds.ylen, bounds.zlen)
+                  assert valid and math.isfinite(volume) and volume > 0
+          PY

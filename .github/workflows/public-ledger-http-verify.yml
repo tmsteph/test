@@ -1,0 +1,21 @@
+name: Public ledger HTTP verification
+on:
+  push:
+    branches: [upstream/public-ledger-http-verify]
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Compare live HTTP response with pinned source
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --max-time 25 'https://raw.githubusercontent.com/tmsteph/tmsteph-redesign-2025/e50579742b0c38a1bf88519859eab9f55b70ffbc/opensource.html' -o source.html
+          curl -fsSL --max-time 25 -H 'Cache-Control: no-cache' 'https://tmsteph.com/opensource.html' -o live.html
+          sha256sum source.html live.html
+          grep -Fq 'Validated two STEP models with open-source CAD tooling' live.html
+          grep -Fq 'all 339 passed' live.html
+          cmp source.html live.html
+          echo 'Exact source/live match verified'

@@ -9,32 +9,35 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
-      - name: Verify published historical source and list archive contents
+      - name: Verify published historical archives and inventory without extraction
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import hashlib, io, json, tarfile, urllib.request, urllib.parse
-          expected = "898d0c193544b59021ac9552012dd294a0725cc74f9aff763f5554c49ddf997c"
-          with urllib.request.urlopen("https://pypi.org/pypi/libresoc-ieee754fpu/0.0.1/json", timeout=25) as response:
-              meta = json.load(response)
-          candidates = [f for f in meta["urls"] if f["packagetype"] == "sdist" and f["digests"]["sha256"] == expected]
-          assert len(candidates) == 1
-          f = candidates[0]
-          assert urllib.parse.urlsplit(f["url"]).hostname == "files.pythonhosted.org"
-          with urllib.request.urlopen(f["url"], timeout=45) as response:
-              assert urllib.parse.urlsplit(response.url).hostname == "files.pythonhosted.org"
-              data = response.read(16 * 1024 * 1024 + 1)
-          assert len(data) <= 16 * 1024 * 1024
-          assert hashlib.sha256(data).hexdigest() == expected
-          print("SHA256 verified:", expected, "bytes:", len(data), "uploaded:", f["upload_time_iso_8601"])
-          with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
-              members = archive.getmembers()
-              print("Archive entries:", len(members))
-              names = [m.name for m in members if m.isfile()]
-              print("Python files:", sum(n.endswith(".py") for n in names))
-              print("Test-like paths:", sum("test" in n.lower() and n.endswith(".py") for n in names))
-              for name in [n for n in names if any(x in n.lower() for x in ("readme", "license", "setup.py", "test", "pkg-info"))][:35]:
-                  print(repr(name))
-          print("Historical archive only; no extraction, source execution, tests or current upstream HEAD claim.")
+          packages = [
+              ("libresoc-nmutil", "0.0.1", "0cf9f38dd18384037ec18a12a3a89a00ae3825efd12a04dee29ffe48720868cd"),
+              ("libresoc-openpower-isa", "0.0.3", "2c734b5892031a5ccd3ad154ea46730f5dc046b116c5573815f6ff5cd63fe36c"),
+          ]
+          for name, version, expected in packages:
+              with urllib.request.urlopen(f"https://pypi.org/pypi/{name}/{version}/json", timeout=20) as response:
+                  assert urllib.parse.urlsplit(response.url).hostname == "pypi.org"
+                  meta = json.loads(response.read(2 * 1024 * 1024))
+              candidates = [f for f in meta["urls"] if f["packagetype"] == "sdist" and f["digests"]["sha256"] == expected]
+              assert len(candidates) == 1
+              f = candidates[0]
+              assert urllib.parse.urlsplit(f["url"]).hostname == "files.pythonhosted.org"
+              with urllib.request.urlopen(f["url"], timeout=30) as response:
+                  assert urllib.parse.urlsplit(response.url).hostname == "files.pythonhosted.org"
+                  data = response.read(2 * 1024 * 1024 + 1)
+              assert len(data) <= 2 * 1024 * 1024
+              assert hashlib.sha256(data).hexdigest() == expected
+              print(name, version, "SHA256 verified:", expected, "bytes:", len(data), "uploaded:", f["upload_time_iso_8601"])
+              with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+                  members = archive.getmembers()
+                  names = [m.name for m in members if m.isfile()]
+                  print("Entries:", len(members), "Python files:", sum(n.endswith(".py") for n in names), "Test-like paths:", sum("test" in n.lower() and n.endswith(".py") for n in names))
+                  for path in [n for n in names if any(x in n.lower() for x in ("readme", "license", "setup.py", "test", "pkg-info"))][:25]:
+                      print(repr(path))
+          print("Historical release inventory only; no extraction, source execution, tests or current upstream HEAD claim.")
           PY

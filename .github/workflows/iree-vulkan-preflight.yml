@@ -70,8 +70,13 @@ jobs:
           ninja -C build -t commands iree-opt > "$RUNNER_TEMP/iree-opt-plan.txt"
           wc -l "$RUNNER_TEMP/iree-opt-plan.txt"
           test "$(df -Pk . | awk 'NR==2 {print $4}')" -ge 20971520
-          # Bounded compile; use only the standard public runner. No hardware.
-          timeout 270m cmake --build build --target iree-opt --parallel 3
+          # Conversion/Passes.h includes dialect headers outside the minimal target graph.
+          # Generate the pinned MLIR public headers before the full compiler build.
+          timeout 25m cmake --build build --target mlir-headers --parallel 3
+          test -s build/llvm-project/tools/mlir/include/mlir/Dialect/OpenACC/OpenACCOpsDialect.h.inc
+          echo 'OpenACC generated header verified before compiler build.'
+          # Bounded compile; standard public runner only. No hardware.
+          timeout 245m cmake --build build --target iree-opt --parallel 3
           df -h .
           OPT=build/tools/iree-opt
           test -x "$OPT"

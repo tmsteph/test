@@ -1,4 +1,4 @@
-name: IREE pinned Vulkan candidate and baseline comparison
+name: IREE pinned Vulkan edge diagnostics and baseline
 on:
   push:
     branches: [upstream/iree-vulkan-build-preflight]
@@ -123,6 +123,39 @@ jobs:
           assert 'memref<4xvector<2xi64>' in native
           targetless = invoke(fixture(64, False).replace(' attributes {hal.executable.target = #target}', ''), first, 'targetless-i64-control')
           assert 'memref<4xvector<2xi64>' in targetless
+          # Edge cases are independent diagnostics: verifier success is not a byte oracle.
+          import json
+          evidence = root / 'iree-edge-evidence'
+          evidence.mkdir(exist_ok=True)
+          original = fixture(64, False)
+          masked = original.replace('@copy()', '@copy(%count: index)').replace(
+              '  %v = vector.transfer_read', '  %mask = vector.create_mask %count : vector<2xi1>\n  %v = vector.transfer_read').replace(
+              '%zero {in_bounds', '%zero, %mask {in_bounds').replace(
+              '%dst[%c0] {in_bounds', '%dst[%c0], %mask {in_bounds')
+          # Make sure fixture construction actually inserted the mask.
+          assert 'vector.create_mask' in masked and masked.count('%mask') == 3
+          tail = original.replace('%c0 = arith.constant 0 : index', '%c0 = arith.constant 7 : index').replace('in_bounds = [true]', 'in_bounds = [false]')
+          stride = original.replace('memref<8xi64, #spirv', 'memref<8xi64, strided<[2], offset: 0>, #spirv')
+          cases = {'masked-dynamic': masked, 'tail-oob': tail, 'stride-two': stride}
+          def diagnose(label, source, passes, phase):
+              f = evidence / (label + '.mlir')
+              f.write_text(source)
+              p = subprocess.run([opt, '--pass-pipeline=builtin.module(func.func(' + passes + '))', str(f)], text=True, capture_output=True, timeout=120)
+              (evidence / (label + '.' + phase + '.stdout')).write_text(p.stdout)
+              (evidence / (label + '.' + phase + '.stderr')).write_text(p.stderr)
+              print('EDGE', label, phase, 'exit', p.returncode, '\n', p.stdout, p.stderr, flush=True)
+              return {'case': label, 'phase': phase, 'exit': p.returncode,
+                      'pair_storage': 'memref<8xvector<2xi32>' in p.stdout,
+                      'remaining_i64': 'xi64' in p.stdout,
+                      'conditional': 'scf.if' in p.stdout}
+          summary = []
+          for label, source in cases.items():
+              summary.append(diagnose(label, source, 'canonicalize', 'parse'))
+              if summary[-1]['exit'] == 0:
+                  summary.append(diagnose(label, source, first, 'candidate-first'))
+                  summary.append(diagnose(label, source, first + ',iree-spirv-emulate-i64', 'candidate-two-pass'))
+          (evidence / 'candidate-summary.json').write_text(json.dumps(summary, indent=2))
+          print('EDGE_SUMMARY', json.dumps(summary), flush=True)
           # Preserve exact inputs for the unmodified compiler comparison.
           print('Candidate pass-level checks complete; no runtime, hardware or performance validation.')
           PY
@@ -151,5 +184,26 @@ jobs:
           for label, expected in [('i32-packed-control', 'memref<4xvector<2xi32>'), ('native-i64-packed-control', 'memref<4xvector<2xi64>'), ('targetless-i64-control', 'memref<4xvector<2xi64>')]:
               p = run(label, first)
               assert p.returncode == 0 and expected in p.stdout
+          # Reuse identical retained edge inputs for the restored compiler.
+          import json
+          evidence = root / 'iree-edge-evidence'
+          summary = []
+          for f in sorted(evidence.glob('*.mlir')):
+              for phase, passes in [('baseline-first', first), ('baseline-two-pass', first + ',iree-spirv-emulate-i64')]:
+                  p = subprocess.run([opt, '--pass-pipeline=builtin.module(func.func(' + passes + '))', str(f)], text=True, capture_output=True, timeout=120)
+                  (evidence / (f.stem + '.' + phase + '.stdout')).write_text(p.stdout)
+                  (evidence / (f.stem + '.' + phase + '.stderr')).write_text(p.stderr)
+                  summary.append({'case': f.stem, 'phase': phase, 'exit': p.returncode, 'remaining_i64': 'xi64' in p.stdout})
+                  print('EDGE', f.stem, phase, 'exit', p.returncode, '\n', p.stdout, p.stderr, flush=True)
+          (evidence / 'baseline-summary.json').write_text(json.dumps(summary, indent=2))
+          print('EDGE_BASELINE_SUMMARY', json.dumps(summary), flush=True)
           print('Baseline comparison complete. Two-pass baseline output is diagnostic, not runtime proof.')
           PY
+      - name: Retain bounded edge fixtures and diagnostics (not executables)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: iree-edge-evidence
+          path: ${{ runner.temp }}/iree-edge-evidence/
+          retention-days: 3
+          if-no-files-found: warn

@@ -1,4 +1,4 @@
-name: IREE pinned Vulkan scalarization candidate
+name: IREE pinned Vulkan candidate and baseline comparison
 on:
   push:
     branches: [upstream/iree-vulkan-build-preflight]
@@ -121,7 +121,35 @@ jobs:
           assert 'memref<4xvector<2xi32>' in control
           native = invoke(fixture(64, True), first, 'native-i64-packed-control')
           assert 'memref<4xvector<2xi64>' in native
+          targetless = invoke(fixture(64, False).replace(' attributes {hal.executable.target = #target}', ''), first, 'targetless-i64-control')
+          assert 'memref<4xvector<2xi64>' in targetless
+          # Preserve exact inputs for the unmodified compiler comparison.
           print('Candidate pass-level checks complete; no runtime, hardware or performance validation.')
           PY
           "$OPT" --split-input-file --pass-pipeline='builtin.module(func.func(iree-spirv-vectorize-load-store,canonicalize,cse))' compiler/src/iree/compiler/Codegen/SPIRV/test/vectorize_load_store.mlir > /dev/null
           echo 'Existing vectorize_load_store fixture smoke passed (not FileCheck).'
+
+          # Rebuild only the changed source and affected link targets against the identical source pin.
+          git restore -- compiler/src/iree/compiler/Codegen/SPIRV/SPIRVVectorizeLoadStore.cpp
+          git diff --exit-code -- compiler/src/iree/compiler/Codegen/SPIRV/SPIRVVectorizeLoadStore.cpp
+          timeout 25m cmake --build build --target iree-opt --parallel 3
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          opt = os.environ['OPT']
+          first = 'iree-spirv-vectorize-load-store,canonicalize,cse'
+          def run(label, passes):
+              p = subprocess.run([opt, '--pass-pipeline=builtin.module(func.func(' + passes + '))', str(root / (label + '.mlir'))], text=True, capture_output=True, timeout=120)
+              print('BASELINE', label, 'exit', p.returncode, '\n', p.stdout, p.stderr, flush=True)
+              return p
+          original = run('emulated-i64-scalar-storage', first)
+          assert original.returncode == 0
+          assert 'memref<4xvector<2xi64>' in original.stdout, 'baseline did not reproduce packed i64'
+          two = run('emulated-i64-two-pass', first + ',iree-spirv-emulate-i64')
+          print('BASELINE_TWO_PASS_EXIT', two.returncode)
+          print('BASELINE_TWO_PASS_HAS_I64', 'xi64' in two.stdout)
+          for label, expected in [('i32-packed-control', 'memref<4xvector<2xi32>'), ('native-i64-packed-control', 'memref<4xvector<2xi64>'), ('targetless-i64-control', 'memref<4xvector<2xi64>')]:
+              p = run(label, first)
+              assert p.returncode == 0 and expected in p.stdout
+          print('Baseline comparison complete. Two-pass baseline output is diagnostic, not runtime proof.')
+          PY

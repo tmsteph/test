@@ -1,4 +1,4 @@
-name: IREE pinned Vulkan compiler preflight
+name: IREE pinned Vulkan scalarization candidate
 on:
   push:
     branches: [upstream/iree-vulkan-build-preflight]
@@ -10,9 +10,9 @@ concurrency:
 jobs:
   configure:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 300
     steps:
-      - name: Configure pinned upstream source (no build or hardware)
+      - name: Build and test target-gated candidate (software only)
         shell: bash
         run: |
           set -euo pipefail
@@ -36,8 +36,28 @@ jobs:
           du -sh .
           df -h .
           test "$(df -Pk . | awk 'NR==2 {print $4}')" -ge 5242880
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('compiler/src/iree/compiler/Codegen/SPIRV/SPIRVVectorizeLoadStore.cpp')
+          s = p.read_text()
+          edits = [
+              ('#include "iree/compiler/Codegen/SPIRV/Passes.h"', '#include "iree/compiler/Codegen/Dialect/GPU/IR/IREEGPUAttrs.h"\n#include "iree/compiler/Codegen/SPIRV/Passes.h"\n#include "iree/compiler/Codegen/Utils/GPUUtils.h"'),
+              ('  void analyzeMemRefValue(Value value);', '  void analyzeMemRefValue(Value value);\n  bool scalarizeI64 = false;'),
+              ('MemRefUsageAnalysis::MemRefUsageAnalysis(mlir::Operation *op) {', 'MemRefUsageAnalysis::MemRefUsageAnalysis(mlir::Operation *op) {\n  auto gpuTarget = getGPUTargetAttr(op);\n  scalarizeI64 = gpuTarget && !IREE::GPU::bitEnumContainsAll(\n      gpuTarget.getWgp().getCompute().getValue(),\n      IREE::GPU::ComputeBitwidths::Int64);'),
+              ('void MemRefUsageAnalysis::analyzeMemRefValue(Value value) {', 'void MemRefUsageAnalysis::analyzeMemRefValue(Value value) {\n  // Keep scalar i64 storage for the later wide-integer emulation pass.\n  auto type = dyn_cast<MemRefType>(value.getType());\n  if (scalarizeI64 && type && type.getElementType().isSignlessInteger(64)) {\n    return;\n  }'),
+          ]
+          for a, b in edits:
+              assert s.count(a) == 1, a
+              s = s.replace(a, b)
+          p.write_text(s)
+          PY
+          git diff --check
+          git diff --stat
+          git diff -- compiler/src/iree/compiler/Codegen/SPIRV/SPIRVVectorizeLoadStore.cpp
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS_RELEASE='-O1 -DNDEBUG' -DCMAKE_C_FLAGS_RELEASE='-O1 -DNDEBUG' \
+            -DIREE_ENABLE_LLD=ON -DLLVM_PARALLEL_LINK_JOBS=1 \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
             -DIREE_BUILD_COMPILER=ON -DIREE_BUILD_TESTS=OFF \
             -DIREE_BUILD_SAMPLES=OFF -DIREE_BUILD_BENCHMARKS=OFF \
@@ -47,9 +67,56 @@ jobs:
             -DIREE_HAL_DRIVER_DEFAULTS=OFF \
             -DIREE_INPUT_STABLEHLO=OFF -DIREE_INPUT_TORCH=OFF -DIREE_INPUT_TOSA=OFF
           grep -E '^(IREE_TARGET_BACKEND_|IREE_BUILD_COMPILER:|IREE_INPUT_|LLVM_TARGETS_TO_BUILD:)' build/CMakeCache.txt
-          ninja -C build -n iree-opt > "$RUNNER_TEMP/iree-opt-plan.txt"
+          ninja -C build -t commands iree-opt > "$RUNNER_TEMP/iree-opt-plan.txt"
           wc -l "$RUNNER_TEMP/iree-opt-plan.txt"
-          tail -n 5 "$RUNNER_TEMP/iree-opt-plan.txt"
-          du -sh build
+          test "$(df -Pk . | awk 'NR==2 {print $4}')" -ge 20971520
+          # Bounded compile; use only the standard public runner. No hardware.
+          timeout 270m cmake --build build --target iree-opt --parallel 3
           df -h .
-          echo 'Configure and dry-run only; no compiler binary or patch validation.'
+          OPT=build/tools/iree-opt
+          test -x "$OPT"
+          "$OPT" --version
+          export OPT
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          opt = os.environ['OPT']
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          def invoke(text, passes, label):
+              f = root / (label + '.mlir')
+              f.write_text(text)
+              p = subprocess.run([opt, '--pass-pipeline=builtin.module(func.func(' + passes + '))', str(f)], text=True, capture_output=True)
+              print(label, 'exit', p.returncode, '\n', p.stdout, p.stderr, flush=True)
+              assert p.returncode == 0, label
+              return p.stdout
+          def fixture(bits, native):
+              # Copy two elements through transfer operations, with explicit in-bounds.
+              compute = 'fp32|int32|int64' if native else 'fp32|int32'
+              storage = 'b32|b64' if native else 'b32'
+              features = 'spirv:v1.6,cap:Shader,cap:Int64' if native else 'spirv:v1.6,cap:Shader'
+              return f'''#layout = #hal.pipeline.layout<bindings = [#hal.pipeline.binding<storage_buffer>, #hal.pipeline.binding<storage_buffer>]>
+          #target = #hal.executable.target<"vulkan-spirv", "vulkan-spirv-fb", {{iree_codegen.target_info = #iree_gpu.target<arch = "", features = "{features}", wgp = <compute = {compute}, storage = {storage}, subgroup = none, subgroup_size_choices = [32], max_workgroup_sizes = [1024, 1024, 1024], max_thread_count_per_workgroup = 1024, max_workgroup_memory_bytes = 65536, max_workgroup_counts = [65535, 65535, 65535]>>}}>
+          func.func @copy() attributes {{hal.executable.target = #target}} {{
+            %c0 = arith.constant 0 : index
+            %zero = arith.constant 0 : i{bits}
+            %src = hal.interface.binding.subspan layout(#layout) binding(0) : memref<8xi{bits}, #spirv.storage_class<StorageBuffer>>
+            %dst = hal.interface.binding.subspan layout(#layout) binding(1) : memref<8xi{bits}, #spirv.storage_class<StorageBuffer>>
+            %v = vector.transfer_read %src[%c0], %zero {{in_bounds = [true]}} : memref<8xi{bits}, #spirv.storage_class<StorageBuffer>>, vector<2xi{bits}>
+            vector.transfer_write %v, %dst[%c0] {{in_bounds = [true]}} : vector<2xi{bits}>, memref<8xi{bits}, #spirv.storage_class<StorageBuffer>>
+            return
+          }}
+          '''
+          first = 'iree-spirv-vectorize-load-store,canonicalize,cse'
+          wide = invoke(fixture(64, False), first, 'emulated-i64-scalar-storage')
+          assert 'memref<8xi64' in wide and 'memref<4xvector<2xi64>' not in wide
+          assert wide.count('memref.load ') == 2 and wide.count('memref.store ') == 2
+          out = invoke(fixture(64, False), first + ',iree-spirv-emulate-i64', 'emulated-i64-two-pass')
+          assert 'memref<8xvector<2xi32>' in out
+          assert 'memref<4xvector<2xi64>' not in out
+          control = invoke(fixture(32, False), first, 'i32-packed-control')
+          assert 'memref<4xvector<2xi32>' in control
+          native = invoke(fixture(64, True), first, 'native-i64-packed-control')
+          assert 'memref<4xvector<2xi64>' in native
+          print('Candidate pass-level checks complete; no runtime, hardware or performance validation.')
+          PY
+          "$OPT" --split-input-file --pass-pipeline='builtin.module(func.func(iree-spirv-vectorize-load-store,canonicalize,cse))' compiler/src/iree/compiler/Codegen/SPIRV/test/vectorize_load_store.mlir > /dev/null
+          echo 'Existing vectorize_load_store fixture smoke passed (not FileCheck).'

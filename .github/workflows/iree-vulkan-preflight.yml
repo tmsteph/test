@@ -1,0 +1,55 @@
+name: IREE pinned Vulkan compiler preflight
+on:
+  push:
+    branches: [upstream/iree-vulkan-build-preflight]
+    paths: [.github/workflows/iree-vulkan-preflight.yml]
+permissions: {}
+concurrency:
+  group: iree-vulkan-preflight
+  cancel-in-progress: true
+jobs:
+  configure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Configure pinned upstream source (no build or hardware)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          cd "$RUNNER_TEMP"
+          df -h .
+          free -h
+          cmake --version
+          ninja --version
+          clang --version
+          test "$(df -Pk . | awk 'NR==2 {print $4}')" -ge 10485760
+          git init iree
+          cd iree
+          git remote add origin https://github.com/iree-org/iree.git
+          git fetch --depth=1 origin 251111f7b4205a737455a718dcf9091fe6c81e82
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = 251111f7b4205a737455a718dcf9091fe6c81e82
+          git submodule update --init --depth=1 --jobs=2
+          git submodule status
+          test "$(git -C third_party/llvm-project rev-parse HEAD)" = be51926644b36c241377df8455561a03d31818f4
+          du -sh .
+          df -h .
+          test "$(df -Pk . | awk 'NR==2 {print $4}')" -ge 5242880
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DIREE_BUILD_COMPILER=ON -DIREE_BUILD_TESTS=OFF \
+            -DIREE_BUILD_SAMPLES=OFF -DIREE_BUILD_BENCHMARKS=OFF \
+            -DIREE_BUILD_BINDINGS_TFLITE=OFF -DIREE_BUILD_BINDINGS_TFLITE_JAVA=OFF \
+            -DIREE_BUILD_PYTHON_BINDINGS=OFF \
+            -DIREE_TARGET_BACKEND_DEFAULTS=OFF -DIREE_TARGET_BACKEND_VULKAN_SPIRV=ON \
+            -DIREE_HAL_DRIVER_DEFAULTS=OFF \
+            -DIREE_INPUT_STABLEHLO=OFF -DIREE_INPUT_TORCH=OFF -DIREE_INPUT_TOSA=OFF
+          grep -E '^(IREE_TARGET_BACKEND_|IREE_BUILD_COMPILER:|IREE_INPUT_|LLVM_TARGETS_TO_BUILD:)' build/CMakeCache.txt
+          ninja -C build -n iree-opt > "$RUNNER_TEMP/iree-opt-plan.txt"
+          wc -l "$RUNNER_TEMP/iree-opt-plan.txt"
+          tail -n 5 "$RUNNER_TEMP/iree-opt-plan.txt"
+          du -sh build
+          df -h .
+          echo 'Configure and dry-run only; no compiler binary or patch validation.'

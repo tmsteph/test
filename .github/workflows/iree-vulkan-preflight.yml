@@ -1,4 +1,4 @@
-name: IREE pinned Vulkan edge diagnostics and baseline
+name: IREE pinned Vulkan edge diagnostics and isolated SCF conversion
 on:
   push:
     branches: [upstream/iree-vulkan-build-preflight]
@@ -198,6 +198,57 @@ jobs:
           (evidence / 'baseline-summary.json').write_text(json.dumps(summary, indent=2))
           print('EDGE_BASELINE_SUMMARY', json.dumps(summary), flush=True)
           print('Baseline comparison complete. Two-pass baseline output is diagnostic, not runtime proof.')
+          PY
+      - name: Isolate SCF result conversion hypothesis on restored baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/iree"
+          git diff --exit-code -- compiler/src/iree/compiler/Codegen/SPIRV/SPIRVVectorizeLoadStore.cpp
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('compiler/src/iree/compiler/Codegen/SPIRV/SPIRVEmulateI64.cpp')
+          s = p.read_text()
+          edits = [
+              ('#include "mlir/Dialect/SPIRV/IR/TargetAndABI.h"', '#include "mlir/Dialect/SCF/Transforms/Patterns.h"\n#include "mlir/Dialect/SPIRV/IR/TargetAndABI.h"'),
+              ('      populateIreeI64EmulationPatterns(typeConverter, patterns);', '      populateIreeI64EmulationPatterns(typeConverter, patterns);\n      scf::populateSCFStructuralTypeConversionsAndLegality(typeConverter, patterns, target);'),
+          ]
+          for a, b in edits:
+              assert s.count(a) == 1, a
+              s = s.replace(a, b)
+          p.write_text(s)
+          PY
+          git diff --check
+          git diff -- compiler/src/iree/compiler/Codegen/SPIRV/SPIRVEmulateI64.cpp
+          timeout 25m cmake --build build --target iree-opt --parallel 3
+          python3 - <<'PY'
+          import os, pathlib, subprocess, json, re
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          evidence = root / 'iree-edge-evidence'
+          opt = 'build/tools/iree-opt'
+          first = 'iree-spirv-vectorize-load-store,canonicalize,cse'
+          summary = []
+          # Test the second candidate independently, with vector packing restored.
+          for label, f, passes in [
+              ('masked-direct-scf', evidence / 'masked-dynamic.baseline-first.stdout', 'iree-spirv-emulate-i64'),
+              ('masked-full-two-pass', evidence / 'masked-dynamic.mlir', first + ',iree-spirv-emulate-i64'),
+              ('native-control', root / 'native-i64-packed-control.mlir', first + ',iree-spirv-emulate-i64'),
+              ('i32-control', root / 'i32-packed-control.mlir', first + ',iree-spirv-emulate-i64'),
+              ('unmasked-original-packing', root / 'emulated-i64-two-pass.mlir', first + ',iree-spirv-emulate-i64'),
+          ]:
+              p = subprocess.run([opt, '--pass-pipeline=builtin.module(func.func(' + passes + '))', str(f)], text=True, capture_output=True, timeout=120)
+              (evidence / (label + '.scf-only.stdout')).write_text(p.stdout)
+              (evidence / (label + '.scf-only.stderr')).write_text(p.stderr)
+              result = {'case': label, 'exit': p.returncode, 'remaining_i64': bool(re.search(r'(?:\\b|x)i64\\b', p.stdout)), 'unrealized_cast': 'unrealized_conversion_cast' in p.stdout, 'conditional': 'scf.if' in p.stdout, 'store': 'memref.store' in p.stdout}
+              summary.append(result)
+              print('SCF_ONLY', result, '\n', p.stdout, p.stderr, flush=True)
+          (evidence / 'scf-only-summary.json').write_text(json.dumps(summary, indent=2))
+          # Preserve evidence before assertions. A pass-level result is not a runtime oracle.
+          for result in summary[:2]:
+              assert result['exit'] == 0 and not result['remaining_i64'] and not result['unrealized_cast'] and result['conditional'] and result['store'], result
+          assert all(result['exit'] == 0 for result in summary[2:4]), summary
+          # Report whether independent packing failure remains; don't conflate the two changes.
+          print('SCF_ONLY_SUMMARY', json.dumps(summary), flush=True)
           PY
       - name: Retain bounded edge fixtures and diagnostics (not executables)
         if: always()

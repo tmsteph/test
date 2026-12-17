@@ -1,4 +1,4 @@
-name: IREE pinned Vulkan edge diagnostics and isolated SCF conversion
+name: IREE pinned combined Vulkan wide integer regressions
 on:
   push:
     branches: [upstream/iree-vulkan-build-preflight]
@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
-      - name: Build and test target-gated candidate (software only)
+      - name: Build and assert combined packing and SCF candidates (software only)
         shell: bash
         run: |
           set -euo pipefail
@@ -45,6 +45,19 @@ jobs:
               ('  void analyzeMemRefValue(Value value);', '  void analyzeMemRefValue(Value value);\n  bool scalarizeI64 = false;'),
               ('MemRefUsageAnalysis::MemRefUsageAnalysis(mlir::Operation *op) {', 'MemRefUsageAnalysis::MemRefUsageAnalysis(mlir::Operation *op) {\n  auto gpuTarget = getGPUTargetAttr(op);\n  scalarizeI64 = gpuTarget && !IREE::GPU::bitEnumContainsAll(\n      gpuTarget.getWgp().getCompute().getValue(),\n      IREE::GPU::ComputeBitwidths::Int64);'),
               ('void MemRefUsageAnalysis::analyzeMemRefValue(Value value) {', 'void MemRefUsageAnalysis::analyzeMemRefValue(Value value) {\n  // Keep scalar i64 storage for the later wide-integer emulation pass.\n  auto type = dyn_cast<MemRefType>(value.getType());\n  if (scalarizeI64 && type && type.getElementType().isSignlessInteger(64)) {\n    return;\n  }'),
+          ]
+          for a, b in edits:
+              assert s.count(a) == 1, a
+              s = s.replace(a, b)
+          p.write_text(s)
+          PY
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('compiler/src/iree/compiler/Codegen/SPIRV/SPIRVEmulateI64.cpp')
+          s = p.read_text()
+          edits = [
+              ('#include "mlir/Dialect/SPIRV/IR/TargetAndABI.h"', '#include "mlir/Dialect/SCF/Transforms/Patterns.h"\n#include "mlir/Dialect/SPIRV/IR/TargetAndABI.h"'),
+              ('      populateIreeI64EmulationPatterns(typeConverter, patterns);', '      populateIreeI64EmulationPatterns(typeConverter, patterns);\n      scf::populateSCFStructuralTypeConversionsAndLegality(typeConverter, patterns, target);'),
           ]
           for a, b in edits:
               assert s.count(a) == 1, a
@@ -123,7 +136,7 @@ jobs:
           assert 'memref<4xvector<2xi64>' in native
           targetless = invoke(fixture(64, False).replace(' attributes {hal.executable.target = #target}', ''), first, 'targetless-i64-control')
           assert 'memref<4xvector<2xi64>' in targetless
-          # Edge cases are independent diagnostics: verifier success is not a byte oracle.
+          # Combined edge regressions: verifier success is not a byte oracle.
           import json
           evidence = root / 'iree-edge-evidence'
           evidence.mkdir(exist_ok=True)
@@ -155,101 +168,27 @@ jobs:
                   summary.append(diagnose(label, source, first, 'candidate-first'))
                   summary.append(diagnose(label, source, first + ',iree-spirv-emulate-i64', 'candidate-two-pass'))
           (evidence / 'candidate-summary.json').write_text(json.dumps(summary, indent=2))
-          print('EDGE_SUMMARY', json.dumps(summary), flush=True)
-          # Preserve exact inputs for the unmodified compiler comparison.
+          print('COMBINED_EDGE_SUMMARY', json.dumps(summary), flush=True)
+          assert len(summary) == 9 and all(r['exit'] == 0 for r in summary), summary
+          for r in summary:
+              if r['phase'] == 'candidate-two-pass':
+                  assert r['pair_storage'] and not r['remaining_i64'], r
+                  if r['case'] == 'masked-dynamic':
+                      assert r['conditional'], r
+                  result = (evidence / (r['case'] + '.candidate-two-pass.stdout')).read_text()
+                  assert 'unrealized_conversion_cast' not in result and 'memref.store' in result, r
+          # Full two-pass controls: native i64 and i32 must still succeed.
+          for label, src, expected in [('combined-native', fixture(64, True), 'memref<4xvector<2xi64>'), ('combined-i32', fixture(32, False), 'memref<4xvector<2xi32>')]:
+              result = invoke(src, first + ',iree-spirv-emulate-i64', label)
+              (evidence / (label + '.stdout')).write_text(result)
+              assert expected in result and 'unrealized_conversion_cast' not in result, label
+          print('COMBINED_ASSERTIONS_PASS', flush=True)
+          # Historical independent baseline and isolated SCF results are preserved in prior runs.
           print('Candidate pass-level checks complete; no runtime, hardware or performance validation.')
           PY
           "$OPT" --split-input-file --pass-pipeline='builtin.module(func.func(iree-spirv-vectorize-load-store,canonicalize,cse))' compiler/src/iree/compiler/Codegen/SPIRV/test/vectorize_load_store.mlir > /dev/null
           echo 'Existing vectorize_load_store fixture smoke passed (not FileCheck).'
 
-          # Rebuild only the changed source and affected link targets against the identical source pin.
-          git restore -- compiler/src/iree/compiler/Codegen/SPIRV/SPIRVVectorizeLoadStore.cpp
-          git diff --exit-code -- compiler/src/iree/compiler/Codegen/SPIRV/SPIRVVectorizeLoadStore.cpp
-          timeout 25m cmake --build build --target iree-opt --parallel 3
-          python3 - <<'PY'
-          import os, pathlib, subprocess
-          root = pathlib.Path(os.environ['RUNNER_TEMP'])
-          opt = os.environ['OPT']
-          first = 'iree-spirv-vectorize-load-store,canonicalize,cse'
-          def run(label, passes):
-              p = subprocess.run([opt, '--pass-pipeline=builtin.module(func.func(' + passes + '))', str(root / (label + '.mlir'))], text=True, capture_output=True, timeout=120)
-              print('BASELINE', label, 'exit', p.returncode, '\n', p.stdout, p.stderr, flush=True)
-              return p
-          original = run('emulated-i64-scalar-storage', first)
-          assert original.returncode == 0
-          assert 'memref<4xvector<2xi64>' in original.stdout, 'baseline did not reproduce packed i64'
-          two = run('emulated-i64-two-pass', first + ',iree-spirv-emulate-i64')
-          print('BASELINE_TWO_PASS_EXIT', two.returncode)
-          print('BASELINE_TWO_PASS_HAS_I64', 'xi64' in two.stdout)
-          for label, expected in [('i32-packed-control', 'memref<4xvector<2xi32>'), ('native-i64-packed-control', 'memref<4xvector<2xi64>'), ('targetless-i64-control', 'memref<4xvector<2xi64>')]:
-              p = run(label, first)
-              assert p.returncode == 0 and expected in p.stdout
-          # Reuse identical retained edge inputs for the restored compiler.
-          import json
-          evidence = root / 'iree-edge-evidence'
-          summary = []
-          for f in sorted(evidence.glob('*.mlir')):
-              for phase, passes in [('baseline-first', first), ('baseline-two-pass', first + ',iree-spirv-emulate-i64')]:
-                  p = subprocess.run([opt, '--pass-pipeline=builtin.module(func.func(' + passes + '))', str(f)], text=True, capture_output=True, timeout=120)
-                  (evidence / (f.stem + '.' + phase + '.stdout')).write_text(p.stdout)
-                  (evidence / (f.stem + '.' + phase + '.stderr')).write_text(p.stderr)
-                  summary.append({'case': f.stem, 'phase': phase, 'exit': p.returncode, 'remaining_i64': 'xi64' in p.stdout})
-                  print('EDGE', f.stem, phase, 'exit', p.returncode, '\n', p.stdout, p.stderr, flush=True)
-          (evidence / 'baseline-summary.json').write_text(json.dumps(summary, indent=2))
-          print('EDGE_BASELINE_SUMMARY', json.dumps(summary), flush=True)
-          print('Baseline comparison complete. Two-pass baseline output is diagnostic, not runtime proof.')
-          PY
-      - name: Isolate SCF result conversion hypothesis on restored baseline
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/iree"
-          git diff --exit-code -- compiler/src/iree/compiler/Codegen/SPIRV/SPIRVVectorizeLoadStore.cpp
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('compiler/src/iree/compiler/Codegen/SPIRV/SPIRVEmulateI64.cpp')
-          s = p.read_text()
-          edits = [
-              ('#include "mlir/Dialect/SPIRV/IR/TargetAndABI.h"', '#include "mlir/Dialect/SCF/Transforms/Patterns.h"\n#include "mlir/Dialect/SPIRV/IR/TargetAndABI.h"'),
-              ('      populateIreeI64EmulationPatterns(typeConverter, patterns);', '      populateIreeI64EmulationPatterns(typeConverter, patterns);\n      scf::populateSCFStructuralTypeConversionsAndLegality(typeConverter, patterns, target);'),
-          ]
-          for a, b in edits:
-              assert s.count(a) == 1, a
-              s = s.replace(a, b)
-          p.write_text(s)
-          PY
-          git diff --check
-          git diff -- compiler/src/iree/compiler/Codegen/SPIRV/SPIRVEmulateI64.cpp
-          timeout 25m cmake --build build --target iree-opt --parallel 3
-          python3 - <<'PY'
-          import os, pathlib, subprocess, json, re
-          root = pathlib.Path(os.environ['RUNNER_TEMP'])
-          evidence = root / 'iree-edge-evidence'
-          opt = 'build/tools/iree-opt'
-          first = 'iree-spirv-vectorize-load-store,canonicalize,cse'
-          summary = []
-          # Test the second candidate independently, with vector packing restored.
-          for label, f, passes in [
-              ('masked-direct-scf', evidence / 'masked-dynamic.baseline-first.stdout', 'iree-spirv-emulate-i64'),
-              ('masked-full-two-pass', evidence / 'masked-dynamic.mlir', first + ',iree-spirv-emulate-i64'),
-              ('native-control', root / 'native-i64-packed-control.mlir', first + ',iree-spirv-emulate-i64'),
-              ('i32-control', root / 'i32-packed-control.mlir', first + ',iree-spirv-emulate-i64'),
-              ('unmasked-original-packing', root / 'emulated-i64-two-pass.mlir', first + ',iree-spirv-emulate-i64'),
-          ]:
-              p = subprocess.run([opt, '--pass-pipeline=builtin.module(func.func(' + passes + '))', str(f)], text=True, capture_output=True, timeout=120)
-              (evidence / (label + '.scf-only.stdout')).write_text(p.stdout)
-              (evidence / (label + '.scf-only.stderr')).write_text(p.stderr)
-              result = {'case': label, 'exit': p.returncode, 'remaining_i64': bool(re.search(r'(?:\\b|x)i64\\b', p.stdout)), 'unrealized_cast': 'unrealized_conversion_cast' in p.stdout, 'conditional': 'scf.if' in p.stdout, 'store': 'memref.store' in p.stdout}
-              summary.append(result)
-              print('SCF_ONLY', result, '\n', p.stdout, p.stderr, flush=True)
-          (evidence / 'scf-only-summary.json').write_text(json.dumps(summary, indent=2))
-          # Preserve evidence before assertions. A pass-level result is not a runtime oracle.
-          for result in summary[:2]:
-              assert result['exit'] == 0 and not result['remaining_i64'] and not result['unrealized_cast'] and result['conditional'] and result['store'], result
-          assert all(result['exit'] == 0 for result in summary[2:4]), summary
-          # Report whether independent packing failure remains; don't conflate the two changes.
-          print('SCF_ONLY_SUMMARY', json.dumps(summary), flush=True)
-          PY
       - name: Retain bounded edge fixtures and diagnostics (not executables)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

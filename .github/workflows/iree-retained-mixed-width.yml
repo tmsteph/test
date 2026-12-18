@@ -1,4 +1,4 @@
-name: IREE normalized SPIR-V diagnostic software execution
+name: IREE retained candidate native target-version discriminator
 on:
   push:
     branches: [upstream/iree-vulkan-build-preflight]
@@ -8,117 +8,101 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
-      - name: Recover serialized binaries without compiler rebuild
+      - name: Recover exact candidate artifact (no rebuild)
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          gh run download 50371932098 --repo tmsteph/test --name iree-mixed-width-evidence --dir serialized
-          mkdir validation
+          gh run download 50317398379 --repo tmsteph/test --name iree-edge-evidence --dir retained
+          test -s retained/candidate-opt.tar.gz
+          test -s retained/tail-oob.mlir
+          sha256sum retained/candidate-opt.tar.gz
+          mkdir candidate
           python3 - <<'PY'
-          import pathlib, hashlib, shutil
-          expected={'i32-2-3':'00be4f47028fb943fb6bf594d0673085510ded5965252ad5b9c187d84f0388f2','i32-2-4':'e14c152ccaf4b10dbc042ed2a46a2e146bced9447c7c927a5b2d9b6b384acb0b'}
-          for name, digest in expected.items():
-              files=[p for p in pathlib.Path('serialized',name+'-binaries').rglob('*') if p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest()==digest]
-              assert len(files)==1,(name,files)
-              shutil.copyfile(files[0],pathlib.Path('validation',name+'.spv'))
-              print(name,digest,files[0].stat().st_size)
+          import tarfile
+          with tarfile.open('retained/candidate-opt.tar.gz') as archive:
+              archive.extractall('candidate', filter='data')
           PY
-      - name: Validate original and diagnostic-normalized shaders
+          test -x candidate/tools/iree-opt
+          test -s candidate/lib/libIREECompiler.so
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/candidate/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          printf 'LD_LIBRARY_PATH=%s\n' "$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+          ldd candidate/tools/iree-opt
+          candidate/tools/iree-opt --version
+      - name: Compare native compiler target versions and execute validated binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
           set -euo pipefail
+          cd "$RUNNER_TEMP"
+          gh run download 50363111423 --repo tmsteph/test --name iree-mixed-width-evidence --dir previous
+          gh run download 50383347667 --repo tmsteph/test --name iree-mixed-width-evidence --dir oracle-evidence
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends spirv-tools mesa-vulkan-drivers vulkan-tools libvulkan-dev
-          cd "$RUNNER_TEMP/validation"
-          spirv-val --version
-          originals_failed=0
-          for f in *.spv; do
-            spirv-dis "$f" -o "$f.spvasm"
-            cat "$f.spvasm"
-            if spirv-val --target-env vulkan1.1 "$f" >"$f.validation.txt" 2>&1; then
-              echo "$f Vulkan 1.1 validation PASS" | tee -a "$f.validation.txt"
-            else
-              originals_failed=1
-              cat "$f.validation.txt"
-            fi
-          done
-          ls /usr/share/vulkan/icd.d/
-          echo "original validation failure flag=$originals_failed"
           export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
           test -r "$VK_DRIVER_FILES"
-          vulkaninfo --summary >vulkan-summary.txt 2>&1
-          cat vulkan-summary.txt
-          # Diagnostic only: for SPIR-V 1.0 remove ONLY storage-buffer interface operands.
-          # Preserve original binaries and record the changed disassembly separately.
-          for f in *.spv; do
-            grep -q 'Version: 1.0' "$f.spvasm"
-            grep -Eq 'OpEntryPoint GLCompute %copy "copy" %__resource_var_0_0_ %__resource_var_0_1_$' "$f.spvasm"
-            sed -E 's/(OpEntryPoint GLCompute %copy "copy") %__resource_var_0_0_ %__resource_var_0_1_$/\1/' "$f.spvasm" > "$f.normalized.spvasm"
-            diff -u "$f.spvasm" "$f.normalized.spvasm" || test "$?" = 1
-            spirv-as --target-env vulkan1.0 "$f.normalized.spvasm" -o "$f.normalized"
-            spirv-val --target-env vulkan1.1 "$f.normalized"
-            echo "$f normalized validation PASS (not original)"
-          done
-          cat >oracle.c <<'C'
-          #include <vulkan/vulkan.h>
-          #include <stdint.h>
-          #include <stdio.h>
-          #include <stdlib.h>
-          #include <string.h>
-          #define VK(x) do { VkResult r=(x); if(r!=VK_SUCCESS){fprintf(stderr,"%s: %d\n",#x,r);exit(2);} } while(0)
-          #define N 16
-          static VkDevice dev;
-          static VkPhysicalDevice phys;
-          typedef struct {VkBuffer b; VkDeviceMemory m; uint32_t *p;} Buffer;
-          static Buffer makebuf(void){
-           Buffer b={0};
-           VkBufferCreateInfo ci={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=N*4,.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,.sharingMode=VK_SHARING_MODE_EXCLUSIVE};
-           VK(vkCreateBuffer(dev,&ci,0,&b.b));
-           VkMemoryRequirements req;vkGetBufferMemoryRequirements(dev,b.b,&req);
-           VkPhysicalDeviceMemoryProperties mp;vkGetPhysicalDeviceMemoryProperties(phys,&mp);
-           uint32_t i=0; for(;i<mp.memoryTypeCount;i++)if((req.memoryTypeBits&(1u<<i)) && (mp.memoryTypes[i].propertyFlags&6)==6)break;
-           if(i==mp.memoryTypeCount)exit(3);
-           VkMemoryAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.allocationSize=req.size,.memoryTypeIndex=i};
-           VK(vkAllocateMemory(dev,&ai,0,&b.m)); VK(vkBindBufferMemory(dev,b.b,b.m,0)); VK(vkMapMemory(dev,b.m,0,N*4,0,(void**)&b.p));return b;
-          }
-          int main(int argc,char**argv){
-           if(argc!=3)return 2;unsigned count=atoi(argv[2]);if(count!=3&&count!=4)return 2;
-           FILE*f=fopen(argv[1],"rb");if(!f)return 2;fseek(f,0,SEEK_END);long n=ftell(f);rewind(f);if(n<=0||n%4)return 2;uint32_t*code=malloc(n);if(fread(code,1,n,f)!=(size_t)n)return 2;fclose(f);
-           VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.apiVersion=VK_API_VERSION_1_1};
-           VkInstanceCreateInfo ii={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,.pApplicationInfo=&app};VkInstance inst;VK(vkCreateInstance(&ii,0,&inst));
-           uint32_t np=1;VK(vkEnumeratePhysicalDevices(inst,&np,&phys));if(!np)return 3;VkPhysicalDeviceProperties props;vkGetPhysicalDeviceProperties(phys,&props);printf("device=%s\n",props.deviceName);if(props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU)return 3;
-           uint32_t nq=0;vkGetPhysicalDeviceQueueFamilyProperties(phys,&nq,0);VkQueueFamilyProperties*qp=calloc(nq,sizeof(*qp));vkGetPhysicalDeviceQueueFamilyProperties(phys,&nq,qp);uint32_t q=0;for(;q<nq;q++)if(qp[q].queueFlags&VK_QUEUE_COMPUTE_BIT)break;free(qp);if(q==nq)return 3;
-           float priority=1;VkDeviceQueueCreateInfo qi={.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,.queueFamilyIndex=q,.queueCount=1,.pQueuePriorities=&priority};VkDeviceCreateInfo di={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,.pQueueCreateInfos=&qi};VK(vkCreateDevice(phys,&di,0,&dev));VkQueue queue;vkGetDeviceQueue(dev,q,0,&queue);
-           Buffer src=makebuf(),dst=makebuf();
-           VkDescriptorSetLayoutBinding bindings[2]={{.binding=0,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.descriptorCount=1,.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT},{.binding=1,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.descriptorCount=1,.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT}};
-           VkDescriptorSetLayoutCreateInfo li={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,.bindingCount=2,.pBindings=bindings};VkDescriptorSetLayout dl;VK(vkCreateDescriptorSetLayout(dev,&li,0,&dl));
-           VkPipelineLayoutCreateInfo pli={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=1,.pSetLayouts=&dl};VkPipelineLayout pl;VK(vkCreatePipelineLayout(dev,&pli,0,&pl));
-           VkShaderModuleCreateInfo smi={.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,.codeSize=n,.pCode=code};VkShaderModule sm;VK(vkCreateShaderModule(dev,&smi,0,&sm));free(code);
-           VkComputePipelineCreateInfo pci={.sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,.stage={.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,.stage=VK_SHADER_STAGE_COMPUTE_BIT,.module=sm,.pName="copy"},.layout=pl};VkPipeline pipe;VK(vkCreateComputePipelines(dev,0,1,&pci,0,&pipe));
-           VkDescriptorPoolSize ps={.type=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.descriptorCount=2};VkDescriptorPoolCreateInfo dpi={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,.maxSets=1,.poolSizeCount=1,.pPoolSizes=&ps};VkDescriptorPool dp;VK(vkCreateDescriptorPool(dev,&dpi,0,&dp));VkDescriptorSetAllocateInfo dsi={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,.descriptorPool=dp,.descriptorSetCount=1,.pSetLayouts=&dl};VkDescriptorSet ds;VK(vkAllocateDescriptorSets(dev,&dsi,&ds));
-           VkDescriptorBufferInfo bi[2]={{.buffer=src.b,.range=N*4},{.buffer=dst.b,.range=N*4}};VkWriteDescriptorSet writes[2]={{.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=ds,.dstBinding=0,.descriptorCount=1,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.pBufferInfo=&bi[0]},{.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=ds,.dstBinding=1,.descriptorCount=1,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.pBufferInfo=&bi[1]}};vkUpdateDescriptorSets(dev,2,writes,0,0);
-           VkCommandPoolCreateInfo cpi={.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,.queueFamilyIndex=q};VkCommandPool cp;VK(vkCreateCommandPool(dev,&cpi,0,&cp));VkCommandBufferAllocateInfo cai={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,.commandPool=cp,.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY,.commandBufferCount=1};VkCommandBuffer cb;VK(vkAllocateCommandBuffers(dev,&cai,&cb));
-           VkCommandBufferBeginInfo cbi={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};VK(vkBeginCommandBuffer(cb,&cbi));
-           VkMemoryBarrier before={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT,.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT};vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&before,0,0,0,0);
-           vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_COMPUTE,pipe);vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,pl,0,1,&ds,0,0);vkCmdDispatch(cb,1,1,1);
-           VkMemoryBarrier after={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT,.dstAccessMask=VK_ACCESS_HOST_READ_BIT};vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&after,0,0,0,0);VK(vkEndCommandBuffer(cb));
-           VkSubmitInfo si={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cb};uint32_t state=0x12345678u;
-           for(unsigned trial=0;trial<64;trial++){uint32_t s[N],d[N];for(unsigned i=0;i<N;i++){state^=state<<13;state^=state>>17;state^=state<<5;s[i]=state;d[i]=~s[i];src.p[i]=s[i];dst.p[i]=d[i];}VK(vkQueueSubmit(queue,1,&si,0));VK(vkQueueWaitIdle(queue));for(unsigned i=0;i<N;i++){if(src.p[i]!=s[i]||dst.p[i]!=(i<count?s[i]:d[i])){fprintf(stderr,"mismatch trial %u index %u\n",trial,i);return 1;}}}
-           printf("64/64 actual dispatch patterns pass, copy %u words, source and destination tail intact\n",count);
-           vkDestroyCommandPool(dev,cp,0);vkDestroyDescriptorPool(dev,dp,0);vkDestroyPipeline(dev,pipe,0);vkDestroyShaderModule(dev,sm,0);vkDestroyPipelineLayout(dev,pl,0);vkDestroyDescriptorSetLayout(dev,dl,0);vkUnmapMemory(dev,src.m);vkUnmapMemory(dev,dst.m);vkDestroyBuffer(dev,src.b,0);vkDestroyBuffer(dev,dst.b,0);vkFreeMemory(dev,src.m,0);vkFreeMemory(dev,dst.m,0);vkDestroyDevice(dev,0);vkDestroyInstance(inst,0);return 0;
-          }
-          C
-          cc -std=c11 -Wall -Wextra -O2 oracle.c -lvulkan -o oracle
-          ./oracle i32-2-3.spv.normalized 3 | tee normalized-3-runtime.txt
-          ./oracle i32-2-4.spv.normalized 4 | tee normalized-4-runtime.txt
-      - name: Retain validation evidence
+          mkdir mixed-evidence
+          test -s oracle-evidence/oracle.c
+          cc -std=c11 -Wall -Wextra -O2 oracle-evidence/oracle.c -lvulkan -o oracle
+          python3 - <<'PY'
+          import pathlib, subprocess, json, hashlib, struct
+          root=pathlib.Path.cwd()
+          out=root/'mixed-evidence'
+          opt=root/'candidate/tools/iree-opt'
+          pipeline='builtin.module(hal.executable(hal.executable.variant(builtin.module(iree-codegen-linalg-to-spirv-pipeline))))'
+          rows=[]
+          def run(args, label):
+              r=subprocess.run([str(x) for x in args],capture_output=True,text=True,timeout=90)
+              (out/(label+'.stdout')).write_text(r.stdout)
+              (out/(label+'.stderr')).write_text(r.stderr)
+              if r.returncode: print(label,r.returncode,r.stderr[-2500:],flush=True)
+              return r
+          for version,env in [('1.3','vulkan1.1'),('1.6','vulkan1.3')]:
+              for name,count in [('i32-2-3',3),('i32-2-4',4)]:
+                  label=name+'-v'+version
+                  src=(root/'previous'/(name+'.wrapped.mlir')).read_text()
+                  assert 'spirv:v1.6' in src
+                  # Change only synthetic target version before native lowering.
+                  p=out/(label+'.mlir')
+                  p.write_text(src.replace('spirv:v1.6','spirv:v'+version))
+                  lower=run([opt,'--mlir-disable-threading','--pass-pipeline='+pipeline,p],label+'-lower')
+                  row=dict(case=name,target=version,lower=lower.returncode)
+                  rows.append(row)
+                  if lower.returncode: continue
+                  print('LOWERED_MODULE',label, [l.strip() for l in lower.stdout.splitlines() if 'spirv.module' in l or 'spirv.EntryPoint' in l],flush=True)
+                  dump=out/(label+'-binaries')
+                  dump.mkdir()
+                  ser='builtin.module(hal.executable(iree-hal-serialize-all-executables{dump-binaries-path='+str(dump)+'}))'
+                  serialized=run([opt,'--mlir-disable-threading','--pass-pipeline='+ser,out/(label+'-lower.stdout')],label+'-serialize')
+                  row['serialize']=serialized.returncode
+                  if serialized.returncode: continue
+                  bins=[q for q in dump.rglob('*') if q.is_file() and q.read_bytes()[:4]==bytes.fromhex('03022307')]
+                  assert len(bins)==1,(label,bins)
+                  raw=bins[0]
+                  blob=raw.read_bytes()
+                  row.update(binary_version=hex(struct.unpack_from('<I',blob,4)[0]),sha256=hashlib.sha256(blob).hexdigest(),size=len(blob))
+                  v=run(['spirv-val','--target-env',env,raw],label+'-validate')
+                  row['validate']=v.returncode
+                  if v.returncode==0:
+                      # No edits to emitted binary. CPU Vulkan oracle reuses prior harness.
+                      rt=run([root/'oracle',raw,count],label+'-runtime')
+                      row['runtime']=rt.returncode
+                      print(rt.stdout,flush=True)
+                  print('NATIVE_TARGET_RESULT',json.dumps(row),flush=True)
+          (out/'target-summary.json').write_text(json.dumps(rows,indent=2))
+          assert len(rows)==4
+          assert all(r.get('validate')==0 and r.get('runtime')==0 for r in rows if r['target']=='1.3'),rows
+          PY
+      - name: Retain probe evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: iree-mixed-width-evidence
-          path: ${{ runner.temp }}/validation/
+          path: ${{ runner.temp }}/mixed-evidence/
           retention-days: 3
           if-no-files-found: warn

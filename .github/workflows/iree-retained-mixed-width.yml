@@ -1,4 +1,4 @@
-name: IREE retained candidate HAL serializer probe
+name: IREE retained candidate native SPIR-V lowering diagnostic
 on:
   push:
     branches: [upstream/iree-vulkan-build-preflight]
@@ -33,157 +33,36 @@ jobs:
           printf 'LD_LIBRARY_PATH=%s\n' "$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
           ldd candidate/tools/iree-opt
           candidate/tools/iree-opt --version
-      - name: Compare mixed vector widths with aligned controls
+      - name: Diagnose native lowering without embedding pipeline
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
+          gh run download 50363111423 --repo tmsteph/test --name iree-mixed-width-evidence --dir previous
+          mkdir mixed-evidence
           python3 - <<'PY'
-          import pathlib, subprocess, json
-          root = pathlib.Path.cwd()
-          opt = root / 'candidate/tools/iree-opt'
-          template = (root / 'retained/tail-oob.mlir').read_text()
-          template = template.replace('arith.constant 7 : index','arith.constant 0 : index').replace('in_bounds = [false]', 'in_bounds = [true]')
-          assert 'arith.constant 0 : index' in template
-          assert template.count('vector.transfer_read') == 1 and template.count('vector.transfer_write') == 1
-          def fixture(bits, widths):
-              src = template
-              if bits == 32:
-                  src = src.replace('i64', 'i32')
-              else:
-                  src = src.replace('fp32|int32', 'fp32|int32|int64').replace('storage = b32', 'storage = b32|b64').replace('cap:Shader', 'cap:Shader,cap:Int64')
-              lines = src.splitlines()
-              read = next(l for l in lines if 'vector.transfer_read' in l)
-              write = next(l for l in lines if 'vector.transfer_write' in l)
-              assert '%v =' in read and '%v,' in write
-              out = []
-              for line in lines:
-                  if line == read:
-                      for i, w in enumerate(widths):
-                          out.append(read.replace('%v =', f'%v{i} =').replace(f'vector<2xi{bits}>', f'vector<{w}xi{bits}>'))
-                  elif line == write:
-                      for i, w in enumerate(widths):
-                          out.append(write.replace('%v,', f'%v{i},').replace(f'vector<2xi{bits}>', f'vector<{w}xi{bits}>'))
-                  else:
-                      out.append(line)
-              return '\n'.join(out) + '\n'
-          evidence = root / 'mixed-evidence'
-          evidence.mkdir()
-          rows = []
-          for bits in (32,64):
-              for widths in ((2,3),(4,6),(2,4)):
-                  label = f'i{bits}-{widths[0]}-{widths[1]}'
-                  p = evidence / (label + '.mlir')
-                  p.write_text(fixture(bits,widths))
-                  for phase, pipeline in [('parse','canonicalize'),('packed','iree-spirv-vectorize-load-store,canonicalize,cse')]:
-                      r = subprocess.run([str(opt), '--pass-pipeline=builtin.module(func.func('+pipeline+'))',str(p)],capture_output=True,text=True,timeout=45)
-                      (evidence/(label+'.'+phase+'.stdout')).write_text(r.stdout)
-                      (evidence/(label+'.'+phase+'.stderr')).write_text(r.stderr)
-                      row = dict(case=label,phase=phase,exit=r.returncode,packed='xvector<' in r.stdout)
-                      rows.append(row)
-                      print('MIXED_WIDTH',json.dumps(row),flush=True)
-                      print(r.stdout,r.stderr,flush=True)
-                      if phase == 'parse':
-                          assert r.returncode == 0, label
-          (evidence/'summary.json').write_text(json.dumps(rows,indent=2))
-          print('Diagnostic probe only: inspect IR and verifier outcomes; no shader execution or byte oracle.')
-          PY
-      - name: Probe exact candidate compiler embedding and HAL serialization
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          cat > mixed-evidence/embed.py <<'PY'
-          import ctypes as c, pathlib, sys
-          src = pathlib.Path(sys.argv[1])
-          mode = sys.argv[2]
-          lib = c.CDLL(str(pathlib.Path("candidate/lib/libIREECompiler.so").resolve()))
-          P = c.c_void_p
-          def bind(name, result, *args):
-              f = getattr(lib, 'ireeCompiler'+name)
-              f.restype = result
-              f.argtypes = args
-              return f
-          init=bind('GlobalInitialize',None)
-          shutdown=bind('GlobalShutdown',None)
-          create=bind('SessionCreate',P)
-          close=bind('SessionDestroy',None,P)
-          flags=bind('SessionSetFlags',P,P,c.c_int,c.POINTER(c.c_char_p))
-          invocation=bind('InvocationCreate',P,P)
-          diag=bind('InvocationEnableConsoleDiagnostics',None,P)
-          destroy=bind('InvocationDestroy',None,P)
-          open_source=bind('SourceOpenFile',P,P,c.c_char_p,c.POINTER(P))
-          free_source=bind('SourceDestroy',None,P)
-          parse=bind('InvocationParseSource',c.c_bool,P,P)
-          pipeline=bind('InvocationPipeline',c.c_bool,P,c.c_int)
-          open_out=bind('OutputOpenFile',P,c.c_char_p,c.POINTER(P))
-          keep=bind('OutputKeep',None,P)
-          free_out=bind('OutputDestroy',None,P)
-          out_ir=bind('InvocationOutputIR',P,P,P)
-          out_hal=bind('InvocationOutputHALExecutable',P,P,P)
-          err_msg=bind('ErrorGetMessage',c.c_char_p,P)
-          err_free=bind('ErrorDestroy',None,P)
-          def check(e):
-              if e:
-                  msg=err_msg(e).decode(errors='replace')
-                  err_free(e)
-                  raise RuntimeError(msg)
-          def write(inv, p, fn):
-              out=P()
-              check(open_out(str(p).encode(),c.byref(out)))
-              try:
-                  check(fn(inv,out))
-                  keep(out)
-              finally: free_out(out)
-          init()
-          session=create()
-          source=P()
-          inv=None
-          try:
-              args=[b'--iree-hal-target-device=vulkan']
-              check(flags(session,len(args),(c.c_char_p*len(args))(*args)))
-              check(open_source(session,str(src).encode(),c.byref(source)))
-              inv=invocation(session)
-              diag(inv)
-              if not parse(inv,source): raise RuntimeError('parse failed')
-              print('EMBED_PARSE_PASS',src.name,flush=True)
-              if not pipeline(inv,1): raise RuntimeError('HAL executable pipeline failed')
-              write(inv,src.with_suffix('.serialized.mlir'),out_ir)
-              write(inv,src.with_suffix('.halbin'),out_hal)
-              assert src.with_suffix('.halbin').stat().st_size > 0
-              print('EMBED_HAL_SERIALIZE_PASS',src.name,src.with_suffix('.halbin').stat().st_size,flush=True)
-          finally:
-              if inv: destroy(inv)
-              if source: free_source(source)
-              close(session)
-              shutdown()
-          PY
-          python3 - <<'PY'
-          import pathlib, subprocess, json, hashlib
-          e=pathlib.Path('mixed-evidence')
+          import pathlib, subprocess, json, shutil
+          root=pathlib.Path.cwd()
+          opt=root/'candidate/tools/iree-opt'
+          out=root/'mixed-evidence'
           rows=[]
-          for p in sorted(e.glob('i*-*-*.mlir')):
-              if p.name.endswith('.wrapped.mlir'): continue
-              s=p.read_text()
-              a=s.index('func.func @copy')
-              prefix=s[:a]
-              body=s[a:].replace('#spirv.storage_class<StorageBuffer>','#hal.descriptor_type<storage_buffer>')
-              # Match the pinned HAL sample wrapper; explicitly bind a one-invocation workgroup.
-              target=next(l for l in prefix.splitlines() if l.startswith('#target = #hal.executable.target'))
-              literal=target.split('#hal.executable.target',1)[1]
-              body=body.replace('attributes {hal.executable.target = #target}', 'attributes {hal.executable.target = #target, translation_info = #iree_codegen.translation_info<pipeline = #iree_gpu.spirv_pipeline<BaseLowering> workgroup_size = [1, 1, 1]>}')
-              wrapper=prefix+'\nmodule {\n  hal.executable private @probe {\n    hal.executable.variant public @vulkan_spirv_fb target('+literal+') {\n      hal.executable.export public @copy ordinal(0) layout(#layout) count(%device: !hal.device) -> (index, index, index) {\n        %one = arith.constant 1 : index\n        hal.return %one, %one, %one : index, index, index\n      }\n      builtin.module {\n'+body+'\n      }\n    }\n  }\n}\n'
-              f=p.with_suffix('.wrapped.mlir')
-              f.write_text(wrapper)
-              r=subprocess.run(['python3',str(e/'embed.py'),str(f),'hal'],capture_output=True,text=True,timeout=60)
-              f.with_suffix('.log').write_text(r.stdout+r.stderr)
-              out=f.with_suffix('.halbin')
-              row=dict(case=p.stem,exit=r.returncode,parse='EMBED_PARSE_PASS' in r.stdout,serialized=out.exists() and out.stat().st_size>0,sha256=hashlib.sha256(out.read_bytes()).hexdigest() if out.exists() else None)
+          for name in ('i32-2-3','i32-2-4'):
+              p=root/'previous'/ (name+'.wrapped.mlir')
+              assert p.is_file(),p
+              shutil.copyfile(p,out/p.name)
+              # Native opt path isolates the C embedding call and prints the last executed pass.
+              nested='builtin.module(hal.executable(hal.executable.variant(builtin.module(iree-codegen-linalg-to-spirv-pipeline))))'
+              r=subprocess.run([str(opt),'--mlir-disable-threading','--mlir-print-ir-before-all','--pass-pipeline='+nested,str(p)],capture_output=True,text=True,timeout=90)
+              (out/(name+'.stdout')).write_text(r.stdout)
+              (out/(name+'.stderr')).write_text(r.stderr)
+              row=dict(case=name,exit=r.returncode,spirv_module='spirv.module' in r.stdout,entry_point='spirv.EntryPoint' in r.stdout)
               rows.append(row)
-              print('HAL_SERIALIZER_PROBE',json.dumps(row),r.stdout,r.stderr[-3500:],flush=True)
-          (e/'hal-serializer-summary.json').write_text(json.dumps(rows,indent=2))
-          assert len(rows)==6,rows
-          assert all(r['exit']==0 and r['serialized'] for r in rows), rows
+              print('NATIVE_LOWERING_DIAGNOSTIC',json.dumps(row),flush=True)
+              print(r.stderr[-10000:],flush=True)
+          (out/'native-summary.json').write_text(json.dumps(rows,indent=2))
+          assert all(r['exit']==0 and r['spirv_module'] for r in rows),rows
           PY
       - name: Retain probe evidence
         if: always()

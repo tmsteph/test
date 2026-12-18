@@ -1,4 +1,4 @@
-name: Standalone MLIR SPIR-V VCE entrypoint discriminator
+name: Standalone MLIR SPIR-V VCE serialization controls
 on:
   push:
     branches: [upstream/iree-vulkan-build-preflight]
@@ -10,112 +10,50 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
-      - name: Recover exact candidate artifact (no rebuild)
+      - name: Reuse standalone VCE outputs and serialize the actual SPIR-V module
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          gh run download 50317398379 --repo tmsteph/test --name iree-edge-evidence --dir retained
-          test -s retained/candidate-opt.tar.gz
-          test -s retained/tail-oob.mlir
-          sha256sum retained/candidate-opt.tar.gz
-          mkdir candidate
-          python3 - <<'PY'
-          import tarfile
-          with tarfile.open('retained/candidate-opt.tar.gz') as archive:
-              archive.extractall('candidate', filter='data')
-          PY
-          test -x candidate/tools/iree-opt
-          test -s candidate/lib/libIREECompiler.so
-          export LD_LIBRARY_PATH="$RUNNER_TEMP/candidate/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          printf 'LD_LIBRARY_PATH=%s\n' "$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
-          ldd candidate/tools/iree-opt
-          candidate/tools/iree-opt --version
-      - name: Isolate VCE from IREE packing and HAL
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
+          gh run download 50402028280 --repo tmsteph/test --name iree-mixed-width-evidence --dir previous
           mkdir mixed-evidence
           sudo apt-get update -qq
-          # Prefer latest distro-provided standalone upstream MLIR tools.
-          pkg=""
-          for v in 22 21 20 19; do
-            if apt-cache show "mlir-$v-tools" >/dev/null 2>&1 && apt-cache show "mlir-$v-tools" | grep -q '^Package:'; then pkg="mlir-$v-tools"; break; fi
-          done
-          echo "Independent tool package: $pkg"
-          if [ -n "$pkg" ]; then
-            sudo apt-get install -y --no-install-recommends "$pkg" spirv-tools
-          else
-            sudo apt-get install -y --no-install-recommends spirv-tools
-          fi
-          cat >mixed-evidence/base.mlir <<'MLIR'
-          module {
-            spirv.module Logical GLSL450 attributes {
-              spirv.target_env = #spirv.target_env<#spirv.vce<v1.6, [Shader], []>, #spirv.resource_limits<>>
-            } {
-              spirv.GlobalVariable @shared : !spirv.ptr<i32, Workgroup>
-              spirv.func @main() "None" {
-                %p = spirv.mlir.addressof @shared : !spirv.ptr<i32, Workgroup>
-                %v = spirv.Constant 1 : i32
-                spirv.Store "Workgroup" %p, %v : i32
-                spirv.Return
-              }
-              spirv.EntryPoint "GLCompute" @main, @shared
-              spirv.ExecutionMode @main "LocalSize", 1, 1, 1
-            }
-          }
-          MLIR
-          export MLIR_PKG="$pkg"
+          sudo apt-get install -y --no-install-recommends mlir-20-tools spirv-tools
           python3 - <<'PY'
-          import os, pathlib, subprocess, json, re, shutil
+          import pathlib, subprocess, json, re, struct
           root=pathlib.Path.cwd()
           out=root/'mixed-evidence'
-          base=(out/'base.mlir').read_text()
+          previous=root/'previous'
+          translate='/usr/lib/llvm-20/bin/mlir-translate'
           def run(args,label):
               r=subprocess.run([str(a) for a in args],capture_output=True,text=True,timeout=60)
               (out/(label+'.stdout')).write_text(r.stdout)
               (out/(label+'.stderr')).write_text(r.stderr)
-              print(label, 'exit',r.returncode,(r.stdout+r.stderr)[-1800:],flush=True)
+              print(label,r.returncode,(r.stdout+r.stderr)[-1500:],flush=True)
               return r
-          pkg=os.environ['MLIR_PKG']
-          tools=[('retained',root/'candidate/tools/iree-opt',None)]
-          if pkg:
-              v=pkg.split('-')[1]
-              tools.append(('standalone',pathlib.Path('/usr/lib/llvm-'+v+'/bin/mlir-opt'),pathlib.Path('/usr/lib/llvm-'+v+'/bin/mlir-translate')))
+          run([translate,'--version'],'version')
           rows=[]
-          for name,opt,translate in tools:
-              run([opt,'--version'],name+'-version')
-              for case,src in [('listed',base),('unlisted',base.replace('@main, @shared','@main'))]:
-                  label=name+'-'+case
-                  p=out/(label+'.mlir')
-                  p.write_text(src)
-                  r=run([opt,'--pass-pipeline=builtin.module(spirv.module(spirv-update-vce))',p],label+'-vce')
-                  row={'tool':name,'case':case,'exit':r.returncode}
-                  rows.append(row)
-                  if r.returncode: continue
-                  m=re.search(r'requires #spirv.vce<v([0-9.]+)',r.stdout)
-                  row['deduced_version']=m.group(1) if m else None
-                  if translate:
-                      # Serializer accepts a single spirv.module wrapped in builtin.module.
-                      q=out/(label+'-vce.stdout')
-                      b=out/(label+'.spv')
-                      sr=run([translate,'--serialize-spirv',q,'-o',b],label+'-serialize')
-                      row['serialize']=sr.returncode
-                      if not sr.returncode:
-                          row['validate']=run(['spirv-val','--target-env','vulkan1.3',b],label+'-validate').returncode
-                      # Positive version-only control; no other IR edits.
-                      if case=='listed' and row['deduced_version']:
-                          control=out/(label+'-v14.mlir')
-                          control.write_text(re.sub(r'(requires #spirv.vce<v)[0-9.]+',r'\g<1>1.4',r.stdout,count=1))
-                          cb=out/(label+'-v14.spv')
-                          cr=run([translate,'--serialize-spirv',control,'-o',cb],label+'-v14-serialize')
-                          if not cr.returncode: row['v14_control_validate']=run(['spirv-val','--target-env','vulkan1.3',cb],label+'-v14-validate').returncode
+          for case,file in [('listed','standalone-listed-vce.stdout'),('unlisted','standalone-unlisted-vce.stdout'),('listed-v14','standalone-listed-v14.mlir')]:
+              src=(previous/file).read_text().strip()
+              # Strip only the outer builtin.module wrapper; serializer requires spirv.module.
+              lines=src.splitlines()
+              assert lines[0].strip()=='module {' and lines[-1].strip()=='}',src
+              p=out/(case+'.mlir')
+              p.write_text('\n'.join(lines[1:-1])+'\n')
+              b=out/(case+'.spv')
+              r=run([translate,'--serialize-spirv',p,'-o',b],case+'-serialize')
+              row={'case':case,'serialize':r.returncode}
+              rows.append(row)
+              if not r.returncode:
+                  row['binary_version']=hex(struct.unpack_from('<I',b.read_bytes(),4)[0])
+                  row['validate']=run(['spirv-val','--target-env','vulkan1.3',b],case+'-validate').returncode
+                  run(['spirv-dis',b],case+'-dis')
           (out/'summary.json').write_text(json.dumps(rows,indent=2))
-          print('VCE_RESULTS',json.dumps(rows),flush=True)
-          assert any(r['exit']==0 for r in rows),rows
+          print('VCE_SERIALIZATION_RESULTS',json.dumps(rows),flush=True)
+          assert all(r['serialize']==0 for r in rows),rows
+          assert next(r for r in rows if r['case']=='unlisted')['validate']==0,rows
+          assert next(r for r in rows if r['case']=='listed-v14')['validate']==0,rows
           PY
       - name: Retain probe evidence
         if: always()

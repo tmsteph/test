@@ -1,4 +1,4 @@
-name: IREE retained candidate native SPIR-V lowering diagnostic
+name: IREE retained candidate native SPIR-V serialization diagnostic
 on:
   push:
     branches: [upstream/iree-vulkan-build-preflight]
@@ -33,36 +33,40 @@ jobs:
           printf 'LD_LIBRARY_PATH=%s\n' "$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
           ldd candidate/tools/iree-opt
           candidate/tools/iree-opt --version
-      - name: Diagnose native lowering without embedding pipeline
+      - name: Serialize exact retained native SPIR-V lowering
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          gh run download 50363111423 --repo tmsteph/test --name iree-mixed-width-evidence --dir previous
+          gh run download 50363700185 --repo tmsteph/test --name iree-mixed-width-evidence --dir previous
           mkdir mixed-evidence
+          candidate/tools/iree-opt --help > mixed-evidence/opt-help.txt
+          grep -E 'serialize.*executables|dump-binaries-path' mixed-evidence/opt-help.txt || true
           python3 - <<'PY'
-          import pathlib, subprocess, json, shutil
+          import pathlib, subprocess, json, hashlib
           root=pathlib.Path.cwd()
           opt=root/'candidate/tools/iree-opt'
           out=root/'mixed-evidence'
           rows=[]
+          helptext=(out/'opt-help.txt').read_text()
+          assert 'iree-hal-serialize-all-executables' in helptext, 'serializer unavailable in retained opt'
           for name in ('i32-2-3','i32-2-4'):
-              p=root/'previous'/ (name+'.wrapped.mlir')
-              assert p.is_file(),p
-              shutil.copyfile(p,out/p.name)
-              # Native opt path isolates the C embedding call and prints the last executed pass.
-              nested='builtin.module(hal.executable(hal.executable.variant(builtin.module(iree-codegen-linalg-to-spirv-pipeline))))'
-              r=subprocess.run([str(opt),'--mlir-disable-threading','--mlir-print-ir-before-all','--pass-pipeline='+nested,str(p)],capture_output=True,text=True,timeout=90)
-              (out/(name+'.stdout')).write_text(r.stdout)
+              p=root/'previous'/(name+'.stdout')
+              assert p.is_file() and 'spirv.module' in p.read_text(), p
+              dump=out/(name+'-binaries')
+              dump.mkdir()
+              pipeline='builtin.module(iree-hal-serialize-all-executables{dump-binaries-path='+str(dump)+'})'
+              r=subprocess.run([str(opt),'--mlir-disable-threading','--pass-pipeline='+pipeline,str(p)],capture_output=True,text=True,timeout=90)
+              (out/(name+'.serialized.mlir')).write_text(r.stdout)
               (out/(name+'.stderr')).write_text(r.stderr)
-              row=dict(case=name,exit=r.returncode,spirv_module='spirv.module' in r.stdout,entry_point='spirv.EntryPoint' in r.stdout)
+              files=[dict(name=str(q.relative_to(out)),size=q.stat().st_size,sha256=hashlib.sha256(q.read_bytes()).hexdigest(),spirv_magic=q.read_bytes()[:4].hex()=='03022307') for q in dump.rglob('*') if q.is_file()]
+              row=dict(case=name,exit=r.returncode,hal_binary='hal.executable.binary' in r.stdout,files=files)
               rows.append(row)
-              print('NATIVE_LOWERING_DIAGNOSTIC',json.dumps(row),flush=True)
-              print(r.stderr[-10000:],flush=True)
-          (out/'native-summary.json').write_text(json.dumps(rows,indent=2))
-          assert all(r['exit']==0 and r['spirv_module'] for r in rows),rows
+              print('NATIVE_SERIALIZATION',json.dumps(row),r.stderr[-4000:],flush=True)
+          (out/'serialization-summary.json').write_text(json.dumps(rows,indent=2))
+          assert all(r['exit']==0 and r['hal_binary'] for r in rows),rows
           PY
       - name: Retain probe evidence
         if: always()

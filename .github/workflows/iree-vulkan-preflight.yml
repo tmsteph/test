@@ -49,6 +49,17 @@ jobs:
           for a, b in edits:
               assert s.count(a) == 1, a
               s = s.replace(a, b)
+          # Conservative alignment and implicit lane bounds, on top of the prior candidate.
+          extra = [
+              ("#include \"mlir/IR/PatternMatch.h\"", "#include \"mlir/IR/Matchers.h\"\n#include \"mlir/IR/PatternMatch.h\""),
+              ("    return vectorBits;\n  }\n\n  return 0;\n}", "    // Research candidate: restrict the new eligibility rule to rank-one\n    // i32/i64 transfers. Leave MMA, narrow types and higher-rank vectors alone.\n    if ((memrefType.getElementType().isSignlessInteger(32) ||\n         memrefType.getElementType().isSignlessInteger(64)) &&\n        llvm::all_of(uses, [](Operation *user) {\n          auto transfer = dyn_cast<VectorTransferOpInterface>(user);\n          return transfer && transfer.getVectorType().getRank() == 1;\n        })) {\n      if (!vectorSize)\n        return 0;\n      if (!memrefType.getLayout().isIdentity()) {\n        auto layout = dyn_cast<StridedLayoutAttr>(memrefType.getLayout());\n        if (!layout || ShapedType::isDynamic(layout.getOffset()) ||\n            layout.getOffset() < 0 ||\n            layout.getOffset() % vectorSize ||\n            layout.getStrides().back() != 1)\n          return 0;\n        for (int64_t stride : llvm::drop_end(layout.getStrides())) {\n          if (ShapedType::isDynamic(stride) || stride < 0 ||\n              stride % vectorSize)\n            return 0;\n        }\n      }\n      for (Operation *user : uses) {\n        auto transfer = cast<VectorTransferOpInterface>(user);\n        llvm::APInt index;\n        if (transfer.hasOutOfBoundsDim() ||\n            !matchPattern(transfer.getIndices().back(), m_ConstantInt(&index)) ||\n            index.getSExtValue() < 0 ||\n            index.getSExtValue() % static_cast<int64_t>(vectorSize))\n          return 0;\n      }\n    }\n    return vectorBits;\n  }\n\n  return 0;\n}"),
+              ("// Helper function to optionally predicate a scalar load/store if there is a\n// mask present.", "// Combine the explicit mask with the logical extent of the projected lane.\n// An unsigned comparison rejects negative indices as well as upper overflow\n// for nonnegative memref extents. Only rank-one transfer callers use this.\nstatic Value addTransferLaneBounds(OpBuilder &b, Location loc, Value base,\n                                   unsigned dim, Value lane, Value mask) {\n  Value dimIndex = arith::ConstantIndexOp::create(b, loc, dim);\n  Value extent = memref::DimOp::create(b, loc, base, dimIndex);\n  Value valid = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult,\n                                      lane, extent);\n  if (mask)\n    valid = arith::AndIOp::create(b, loc, valid, mask);\n  return valid;\n}\n\n// Helper function to optionally predicate a scalar load/store if there is a\n// mask present."),
+              ("      Value iVal = arith::ConstantIndexOp::create(rewriter, loc, i);\n      auto thenCond = [&](OpBuilder &b, Location loc) {\n        indices[dimPos] = affine::AffineApplyOp::create(\n            b, loc, addMap, ValueRange{oldIndex, iVal});\n        Value scalar =\n            memref::LoadOp::create(b, loc, readOp.getBase(), indices);", "      Value iVal = arith::ConstantIndexOp::create(rewriter, loc, i);\n      indices[dimPos] = affine::AffineApplyOp::create(\n          rewriter, loc, addMap, ValueRange{oldIndex, iVal});\n      if (!readOp.isDimInBounds(0))\n        maybeMaskBit = addTransferLaneBounds(rewriter, loc, readOp.getBase(),\n                                             dimPos, indices[dimPos], maybeMaskBit);\n      auto thenCond = [&](OpBuilder &b, Location loc) {\n        Value scalar =\n            memref::LoadOp::create(b, loc, readOp.getBase(), indices);"),
+              ("      Value iVal = arith::ConstantIndexOp::create(rewriter, loc, i);\n      auto thenCond = [&](OpBuilder &b, Location loc) {\n        indices[dimPos] = affine::AffineApplyOp::create(\n            b, loc, addMap, ValueRange{oldIndex, iVal});\n        Value scalar =\n            vector::ExtractOp::create(b, loc, writeOp.getVector(), i);", "      Value iVal = arith::ConstantIndexOp::create(rewriter, loc, i);\n      indices[dimPos] = affine::AffineApplyOp::create(\n          rewriter, loc, addMap, ValueRange{oldIndex, iVal});\n      if (!writeOp.isDimInBounds(0))\n        maybeMaskBit = addTransferLaneBounds(rewriter, loc, writeOp.getBase(),\n                                             dimPos, indices[dimPos], maybeMaskBit);\n      auto thenCond = [&](OpBuilder &b, Location loc) {\n        Value scalar =\n            vector::ExtractOp::create(b, loc, writeOp.getVector(), i);"),
+          ]
+          for a, b in extra:
+              assert s.count(a) == 1, a
+              s = s.replace(a, b)
           p.write_text(s)
           PY
           python3 - <<'PY'
@@ -78,7 +89,7 @@ jobs:
             -DIREE_BUILD_PYTHON_BINDINGS=OFF \
             -DIREE_TARGET_BACKEND_DEFAULTS=OFF -DIREE_TARGET_BACKEND_VULKAN_SPIRV=ON \
             -DIREE_HAL_DRIVER_DEFAULTS=OFF -DIREE_HAL_DRIVER_VULKAN=ON \
-            -DIREE_INPUT_STABLEHLO=OFF -DIREE_INPUT_TORCH=OFF -DIREE_INPUT_TOSA=OFF
+            -DIREE_INPUT_STABLEHLO=OFF -DIREE_INPUT_TORCH=OFF -DIREE_INPUT_TOSA=ON
           grep -E '^(IREE_TARGET_BACKEND_|IREE_BUILD_COMPILER:|IREE_INPUT_|LLVM_TARGETS_TO_BUILD:)' build/CMakeCache.txt
           ninja -C build -t commands iree-opt > "$RUNNER_TEMP/iree-opt-plan.txt"
           wc -l "$RUNNER_TEMP/iree-opt-plan.txt"
@@ -94,7 +105,42 @@ jobs:
           OPT=build/tools/iree-opt
           test -x "$OPT"
           "$OPT" --version
+          "$OPT" --help > "$RUNNER_TEMP/iree-opt-help.txt"
+          grep -F -- 'tosa-to-arith' "$RUNNER_TEMP/iree-opt-help.txt"
+          printf 'module {}\n' | "$OPT" --pass-pipeline='builtin.module(func.func(tosa-to-arith{include-apply-rescale=true use-32-bit=true}))' > /dev/null
+          echo 'TOSA textual parser preflight passed.'
           export OPT
+          # Retain a reusable candidate tool only if the bounded bundle fits.
+          mkdir -p "$RUNNER_TEMP/iree-edge-evidence"
+          python3 - <<'PY'
+          import os, pathlib, shutil, subprocess, tarfile
+          opt = pathlib.Path(os.environ['OPT']).absolute()
+          build = opt.parent.parent.resolve()
+          evidence = pathlib.Path(os.environ['RUNNER_TEMP']) / 'iree-edge-evidence'
+          ldd = subprocess.run(['ldd', str(opt)], capture_output=True, text=True)
+          (evidence / 'candidate-ldd.txt').write_text(ldd.stdout + ldd.stderr)
+          paths = {opt}
+          for line in ldd.stdout.splitlines():
+              for word in line.split():
+                  if word.startswith('/'):
+                      p = pathlib.Path(word)
+                      if p.is_file() and p.is_relative_to(build):
+                          paths.add(p)
+          total = sum(p.stat().st_size for p in paths)
+          if total <= 350 * 1024 * 1024:
+              archive = evidence / 'candidate-opt.tar.gz'
+              with tarfile.open(archive, 'w:gz', compresslevel=1, dereference=True) as out:
+                  for p in sorted(paths):
+                      out.add(p, arcname=str(p.relative_to(build)), recursive=False)
+              if archive.stat().st_size > 150 * 1024 * 1024:
+                  archive.unlink()
+                  print('Candidate archive exceeds 150 MiB cap; not retained.')
+              else:
+                  print('Candidate archive staged:', archive.stat().st_size,
+                        'bytes. System dependencies recorded; portability not asserted.')
+          else:
+              print('Candidate executable/dependencies exceed 350 MiB uncompressed cap.')
+          PY
           python3 - <<'PY'
           import os, pathlib, subprocess
           opt = os.environ['OPT']
@@ -136,6 +182,27 @@ jobs:
           assert 'memref<4xvector<2xi64>' in native
           targetless = invoke(fixture(64, False).replace(' attributes {hal.executable.target = #target}', ''), first, 'targetless-i64-control')
           assert 'memref<4xvector<2xi64>' in targetless
+          # Structural discriminators for the newly guarded cases.
+          # Keep the existing aligned packed controls above unchanged.
+          for bits in (32, 64):
+              raw = fixture(bits, bits == 64)
+              unaligned = raw.replace('arith.constant 0 : index', 'arith.constant 1 : index')
+              u = invoke(unaligned, first, 'unaligned-i'+str(bits))
+              assert ('memref<8xi'+str(bits)) in u, u
+              assert u.count('memref.load ') == 2 and u.count('memref.store ') == 2, u
+              for start in (-1, 7):
+                  tail_probe = raw.replace('arith.constant 0 : index', 'arith.constant '+str(start)+' : index').replace('in_bounds = [true]', 'in_bounds = [false]')
+                  t = invoke(tail_probe, first, 'boundary-i'+str(bits)+'-'+str(start))
+                  assert t.count('memref.load ') == 1 and t.count('memref.store ') == 1, t
+              # Tail read's invalid lane must supply nonzero padding to a safe,
+              # deliberately unaligned destination so scalar output is visible.
+              p = raw.replace('%zero = arith.constant 0 : i', '%zero = arith.constant 99 : i').replace(
+                  '  %zero =', '  %tail = arith.constant 7 : index\n  %one = arith.constant 1 : index\n  %zero =').replace(
+                  '%src[%c0], %zero {in_bounds = [true]}', '%src[%tail], %zero {in_bounds = [false]}').replace('%dst[%c0]', '%dst[%one]')
+              assert '%src[%tail]' in p and '%dst[%one]' in p
+              t = invoke(p, first, 'padding-i'+str(bits))
+              assert t.count('memref.load ') == 1 and t.count('memref.store ') == 2 and '99' in t, t
+          print('ALIGNMENT_AND_BOUNDARY_STRUCTURAL_ASSERTIONS_PASS', flush=True)
           # Combined edge regressions: verifier success is not a byte oracle.
           import json
           evidence = root / 'iree-edge-evidence'
@@ -223,7 +290,7 @@ jobs:
           print('STAGED_CANDIDATE_ASSERTIONS_PASS; not a serialized shader or byte oracle',flush=True)
           PY
 
-      - name: Retain bounded edge fixtures and diagnostics (not executables)
+      - name: Retain bounded edge fixtures, diagnostics and candidate tool if available
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

@@ -55,16 +55,7 @@ jobs:
           # Preserve original binaries and record the changed disassembly separately.
           for f in *.spv; do
             grep -q 'Version: 1.0' "$f.spvasm"
-            grep -Eq 'OpEntryPoint GLCompute %copy "copy" %__resource_var_0_0_ %__resource_var_0_1_
-      - name: Retain validation evidence
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: iree-mixed-width-evidence
-          path: ${{ runner.temp }}/validation/
-          retention-days: 3
-          if-no-files-found: warn
- "$f.spvasm"
+            grep -Eq 'OpEntryPoint GLCompute %copy "copy" %__resource_var_0_0_ %__resource_var_0_1_$' "$f.spvasm"
             sed -E 's/(OpEntryPoint GLCompute %copy "copy") %__resource_var_0_0_ %__resource_var_0_1_$/\1/' "$f.spvasm" > "$f.normalized.spvasm"
             diff -u "$f.spvasm" "$f.normalized.spvasm" || test "$?" = 1
             spirv-as --target-env vulkan1.0 "$f.normalized.spvasm" -o "$f.normalized"

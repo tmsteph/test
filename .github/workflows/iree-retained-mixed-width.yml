@@ -28,6 +28,9 @@ jobs:
               archive.extractall('candidate', filter='data')
           PY
           test -x candidate/tools/iree-opt
+          test -s candidate/lib/libIREECompiler.so
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/candidate/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          printf 'LD_LIBRARY_PATH=%s\n' "$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
           ldd candidate/tools/iree-opt
           candidate/tools/iree-opt --version
       - name: Compare mixed vector widths with aligned controls

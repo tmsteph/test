@@ -1,4 +1,4 @@
-name: IREE retained candidate mixed-width probe
+name: IREE retained candidate HAL serializer probe
 on:
   push:
     branches: [upstream/iree-vulkan-build-preflight]
@@ -17,7 +17,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          gh run download 50287135776 --repo tmsteph/test --name iree-edge-evidence --dir retained
+          gh run download 50317398379 --repo tmsteph/test --name iree-edge-evidence --dir retained
           test -s retained/candidate-opt.tar.gz
           test -s retained/tail-oob.mlir
           sha256sum retained/candidate-opt.tar.gz
@@ -87,6 +87,103 @@ jobs:
                           assert r.returncode == 0, label
           (evidence/'summary.json').write_text(json.dumps(rows,indent=2))
           print('Diagnostic probe only: inspect IR and verifier outcomes; no shader execution or byte oracle.')
+          PY
+      - name: Probe exact candidate compiler embedding and HAL serialization
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          cat > mixed-evidence/embed.py <<'PY'
+          import ctypes as c, pathlib, sys
+          src = pathlib.Path(sys.argv[1])
+          mode = sys.argv[2]
+          lib = c.CDLL(str(pathlib.Path("candidate/lib/libIREECompiler.so").resolve()))
+          P = c.c_void_p
+          def bind(name, result, *args):
+              f = getattr(lib, 'ireeCompiler'+name)
+              f.restype = result
+              f.argtypes = args
+              return f
+          init=bind('GlobalInitialize',None)
+          shutdown=bind('GlobalShutdown',None)
+          create=bind('SessionCreate',P)
+          close=bind('SessionDestroy',None,P)
+          flags=bind('SessionSetFlags',P,P,c.c_int,c.POINTER(c.c_char_p))
+          invocation=bind('InvocationCreate',P,P)
+          diag=bind('InvocationEnableConsoleDiagnostics',None,P)
+          destroy=bind('InvocationDestroy',None,P)
+          open_source=bind('SourceOpenFile',P,P,c.c_char_p,c.POINTER(P))
+          free_source=bind('SourceDestroy',None,P)
+          parse=bind('InvocationParseSource',c.c_bool,P,P)
+          pipeline=bind('InvocationPipeline',c.c_bool,P,c.c_int)
+          open_out=bind('OutputOpenFile',P,c.c_char_p,c.POINTER(P))
+          keep=bind('OutputKeep',None,P)
+          free_out=bind('OutputDestroy',None,P)
+          out_ir=bind('InvocationOutputIR',P,P,P)
+          out_hal=bind('InvocationOutputHALExecutable',P,P,P)
+          err_msg=bind('ErrorGetMessage',c.c_char_p,P)
+          err_free=bind('ErrorDestroy',None,P)
+          def check(e):
+              if e:
+                  msg=err_msg(e).decode(errors='replace')
+                  err_free(e)
+                  raise RuntimeError(msg)
+          def write(inv, p, fn):
+              out=P()
+              check(open_out(str(p).encode(),c.byref(out)))
+              try:
+                  check(fn(inv,out))
+                  keep(out)
+              finally: free_out(out)
+          init()
+          session=create()
+          source=P()
+          inv=None
+          try:
+              args=[b'--iree-hal-target-device=vulkan']
+              check(flags(session,len(args),(c.c_char_p*len(args))(*args)))
+              check(open_source(session,str(src).encode(),c.byref(source)))
+              inv=invocation(session)
+              diag(inv)
+              if not parse(inv,source): raise RuntimeError('parse failed')
+              print('EMBED_PARSE_PASS',src.name,flush=True)
+              if not pipeline(inv,1): raise RuntimeError('HAL executable pipeline failed')
+              write(inv,src.with_suffix('.serialized.mlir'),out_ir)
+              write(inv,src.with_suffix('.halbin'),out_hal)
+              assert src.with_suffix('.halbin').stat().st_size > 0
+              print('EMBED_HAL_SERIALIZE_PASS',src.name,src.with_suffix('.halbin').stat().st_size,flush=True)
+          finally:
+              if inv: destroy(inv)
+              if source: free_source(source)
+              close(session)
+              shutdown()
+          PY
+          python3 - <<'PY'
+          import pathlib, subprocess, json, hashlib
+          e=pathlib.Path('mixed-evidence')
+          rows=[]
+          for p in sorted(e.glob('i*-*-*.mlir')):
+              if p.name.endswith('.wrapped.mlir'): continue
+              s=p.read_text()
+              a=s.index('func.func @copy')
+              prefix=s[:a]
+              body=s[a:].replace('#spirv.storage_class<StorageBuffer>','#hal.descriptor_type<storage_buffer>')
+              # Match the pinned HAL sample wrapper; explicitly bind a one-invocation workgroup.
+              target=next(l for l in prefix.splitlines() if l.startswith('#target = #hal.executable.target'))
+              literal=target.split('#hal.executable.target',1)[1]
+              body=body.replace('attributes {hal.executable.target = #target}', 'attributes {hal.executable.target = #target, translation_info = #iree_codegen.translation_info<pipeline = #iree_gpu.spirv_pipeline<BaseLowering> workgroup_size = [1, 1, 1]>}')
+              wrapper=prefix+'\nmodule {\n  hal.executable private @probe {\n    hal.executable.variant public @vulkan_spirv_fb target('+literal+') {\n      hal.executable.export public @copy ordinal(0) layout(#layout) count(%device: !hal.device) -> (index, index, index) {\n        %one = arith.constant 1 : index\n        hal.return %one, %one, %one : index, index, index\n      }\n      builtin.module {\n'+body+'\n      }\n    }\n  }\n}\n'
+              f=p.with_suffix('.wrapped.mlir')
+              f.write_text(wrapper)
+              r=subprocess.run(['python3',str(e/'embed.py'),str(f),'hal'],capture_output=True,text=True,timeout=60)
+              f.with_suffix('.log').write_text(r.stdout+r.stderr)
+              out=f.with_suffix('.halbin')
+              row=dict(case=p.stem,exit=r.returncode,parse='EMBED_PARSE_PASS' in r.stdout,serialized=out.exists() and out.stat().st_size>0,sha256=hashlib.sha256(out.read_bytes()).hexdigest() if out.exists() else None)
+              rows.append(row)
+              print('HAL_SERIALIZER_PROBE',json.dumps(row),r.stdout,r.stderr[-3500:],flush=True)
+          (e/'hal-serializer-summary.json').write_text(json.dumps(rows,indent=2))
+          assert len(rows)==6,rows
+          assert all(r['exit']==0 and r['serialized'] for r in rows), rows
           PY
       - name: Retain probe evidence
         if: always()

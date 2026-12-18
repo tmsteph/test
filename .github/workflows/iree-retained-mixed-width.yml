@@ -1,4 +1,4 @@
-name: Standalone MLIR SPIR-V VCE serialization controls
+name: Current standalone LLVM SPIR-V VCE regression probe
 on:
   push:
     branches: [upstream/iree-vulkan-build-preflight]
@@ -8,54 +8,74 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
-      - name: Reuse standalone VCE outputs and serialize the actual SPIR-V module
+      - name: Reuse exact independent fixture and install official signed MLIR 23
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          gh run download 50402028280 --repo tmsteph/test --name iree-mixed-width-evidence --dir previous
           mkdir mixed-evidence
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends mlir-20-tools spirv-tools
+          gh run download 50402028280 --repo tmsteph/test --name iree-mixed-width-evidence --dir previous
+          cp previous/base.mlir mixed-evidence/base.mlir
+          curl -fsSL --max-time 30 https://apt.llvm.org/llvm-snapshot.gpg.key -o llvm.asc
+          fingerprint=$(gpg --show-keys --with-colons llvm.asc | awk -F: '$1=="fpr" {print $10; exit}')
+          test "$fingerprint" = 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+          sudo install -m 0644 llvm.asc /usr/share/keyrings/llvm-probe.asc
+          echo 'deb [signed-by=/usr/share/keyrings/llvm-probe.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' | sudo tee /etc/apt/sources.list.d/llvm-probe.list
+          sudo apt-get -o Acquire::Retries=1 -o Acquire::https::Timeout=30 update -qq
+          sudo apt-get install -y --no-install-recommends mlir-23-tools spirv-tools
+          dpkg-query -W mlir-23-tools spirv-tools | tee mixed-evidence/packages.txt
+      - name: Deduce serialize and validate three controls
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
           python3 - <<'PY'
-          import pathlib, subprocess, json, re, struct
-          root=pathlib.Path.cwd()
-          out=root/'mixed-evidence'
-          previous=root/'previous'
-          translate='/usr/lib/llvm-20/bin/mlir-translate'
+          import pathlib, subprocess, re, json, struct
+          out=pathlib.Path('mixed-evidence')
+          base=(out/'base.mlir').read_text()
+          opt='/usr/lib/llvm-23/bin/mlir-opt'
+          translate='/usr/lib/llvm-23/bin/mlir-translate'
           def run(args,label):
               r=subprocess.run([str(a) for a in args],capture_output=True,text=True,timeout=60)
               (out/(label+'.stdout')).write_text(r.stdout)
               (out/(label+'.stderr')).write_text(r.stderr)
-              print(label,r.returncode,(r.stdout+r.stderr)[-1500:],flush=True)
+              print(label,r.returncode,(r.stdout+r.stderr)[-1800:],flush=True)
               return r
-          run([translate,'--version'],'version')
+          run([opt,'--version'],'version')
+          run(['spirv-val','--version'],'validator-version')
           rows=[]
-          for case,file in [('listed','standalone-listed-vce.stdout'),('unlisted','standalone-unlisted-vce.stdout'),('listed-v14','standalone-listed-v14.mlir')]:
-              src=(previous/file).read_text().strip()
-              # Strip only the outer builtin.module wrapper; serializer requires spirv.module.
-              lines=src.splitlines()
-              assert lines[0].strip()=='module {' and lines[-1].strip()=='}',src
-              p=out/(case+'.mlir')
-              p.write_text('\n'.join(lines[1:-1])+'\n')
-              b=out/(case+'.spv')
-              r=run([translate,'--no-implicit-module','--serialize-spirv',p,'-o',b],case+'-serialize')
-              row={'case':case,'serialize':r.returncode}
+          for case,src in [('listed',base),('unlisted',base.replace('@main, @shared','@main')),('listed-v14',base)]:
+              p=out/(case+'-input.mlir')
+              p.write_text(src)
+              r=run([opt,'--pass-pipeline=builtin.module(spirv.module(spirv-update-vce))',p],case+'-vce')
+              row={'case':case,'vce':r.returncode}
               rows.append(row)
-              if not r.returncode:
-                  row['binary_version']=hex(struct.unpack_from('<I',b.read_bytes(),4)[0])
-                  row['validate']=run(['spirv-val','--target-env','vulkan1.3',b],case+'-validate').returncode
-                  run(['spirv-dis',b],case+'-dis')
+              if r.returncode: continue
+              text=r.stdout.strip()
+              m=re.search(r'requires #spirv.vce<v([0-9.]+)',text)
+              row['deduced_version']=m.group(1) if m else None
+              if case=='listed-v14':
+                  text,n=re.subn(r'(requires #spirv.vce<v)[0-9.]+',r'\g<1>1.4',text,count=1)
+                  assert n==1
+              lines=text.splitlines()
+              assert lines[0].strip()=='module {' and lines[-1].strip()=='}',text
+              q=out/(case+'.mlir')
+              q.write_text('\n'.join(lines[1:-1])+'\n')
+              b=out/(case+'.spv')
+              s=run([translate,'--no-implicit-module','--serialize-spirv',q,'-o',b],case+'-serialize')
+              row['serialize']=s.returncode
+              if s.returncode: continue
+              row['binary_version']=hex(struct.unpack_from('<I',b.read_bytes(),4)[0])
+              row['validate']=run(['spirv-val','--target-env','vulkan1.3',b],case+'-validate').returncode
+              run(['spirv-dis',b],case+'-dis')
           (out/'summary.json').write_text(json.dumps(rows,indent=2))
-          print('VCE_SERIALIZATION_RESULTS',json.dumps(rows),flush=True)
-          assert all(r['serialize']==0 for r in rows),rows
-          assert next(r for r in rows if r['case']=='unlisted')['validate']==0,rows
-          assert next(r for r in rows if r['case']=='listed-v14')['validate']==0,rows
+          print('CURRENT_VCE_RESULTS',json.dumps(rows),flush=True)
+          assert all(r.get('serialize')==0 for r in rows),rows
+          assert all(r.get('validate')==0 for r in rows if r['case']!='listed'),rows
           PY
-      - name: Retain probe evidence
+      - name: Retain evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

@@ -57,7 +57,7 @@ jobs:
               assert p.is_file() and 'spirv.module' in p.read_text(), p
               dump=out/(name+'-binaries')
               dump.mkdir()
-              pipeline='builtin.module(iree-hal-serialize-all-executables{dump-binaries-path='+str(dump)+'})'
+              pipeline='builtin.module(hal.executable(iree-hal-serialize-all-executables{dump-binaries-path='+str(dump)+'}))'
               r=subprocess.run([str(opt),'--mlir-disable-threading','--pass-pipeline='+pipeline,str(p)],capture_output=True,text=True,timeout=90)
               (out/(name+'.serialized.mlir')).write_text(r.stdout)
               (out/(name+'.stderr')).write_text(r.stderr)

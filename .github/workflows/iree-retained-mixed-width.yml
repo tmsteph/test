@@ -1,4 +1,4 @@
-name: IREE retained candidate native SPIR-V serialization diagnostic
+name: IREE retained SPIR-V independent validation
 on:
   push:
     branches: [upstream/iree-vulkan-build-preflight]
@@ -8,71 +8,52 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 8
     steps:
-      - name: Recover exact candidate artifact (no rebuild)
+      - name: Recover serialized binaries without compiler rebuild
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          gh run download 50317398379 --repo tmsteph/test --name iree-edge-evidence --dir retained
-          test -s retained/candidate-opt.tar.gz
-          test -s retained/tail-oob.mlir
-          sha256sum retained/candidate-opt.tar.gz
-          mkdir candidate
+          gh run download 50371932098 --repo tmsteph/test --name iree-mixed-width-evidence --dir serialized
+          mkdir validation
           python3 - <<'PY'
-          import tarfile
-          with tarfile.open('retained/candidate-opt.tar.gz') as archive:
-              archive.extractall('candidate', filter='data')
+          import pathlib, hashlib, shutil
+          expected={'i32-2-3':'00be4f47028fb943fb6bf594d0673085510ded5965252ad5b9c187d84f0388f2','i32-2-4':'e14c152ccaf4b10dbc042ed2a46a2e146bced9447c7c927a5b2d9b6b384acb0b'}
+          for name, digest in expected.items():
+              files=[p for p in pathlib.Path('serialized',name+'-binaries').rglob('*') if p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest()==digest]
+              assert len(files)==1,(name,files)
+              shutil.copyfile(files[0],pathlib.Path('validation',name+'.spv'))
+              print(name,digest,files[0].stat().st_size)
           PY
-          test -x candidate/tools/iree-opt
-          test -s candidate/lib/libIREECompiler.so
-          export LD_LIBRARY_PATH="$RUNNER_TEMP/candidate/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          printf 'LD_LIBRARY_PATH=%s\n' "$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
-          ldd candidate/tools/iree-opt
-          candidate/tools/iree-opt --version
-      - name: Serialize exact retained native SPIR-V lowering
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
+      - name: Independently validate and disassemble
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP"
-          gh run download 50363700185 --repo tmsteph/test --name iree-mixed-width-evidence --dir previous
-          mkdir mixed-evidence
-          candidate/tools/iree-opt --help > mixed-evidence/opt-help.txt
-          grep -E 'serialize.*executables|dump-binaries-path' mixed-evidence/opt-help.txt || true
-          python3 - <<'PY'
-          import pathlib, subprocess, json, hashlib
-          root=pathlib.Path.cwd()
-          opt=root/'candidate/tools/iree-opt'
-          out=root/'mixed-evidence'
-          rows=[]
-          helptext=(out/'opt-help.txt').read_text()
-          assert 'iree-hal-serialize-all-executables' in helptext, 'serializer unavailable in retained opt'
-          for name in ('i32-2-3','i32-2-4'):
-              p=root/'previous'/(name+'.stdout')
-              assert p.is_file() and 'spirv.module' in p.read_text(), p
-              dump=out/(name+'-binaries')
-              dump.mkdir()
-              pipeline='builtin.module(hal.executable(iree-hal-serialize-all-executables{dump-binaries-path='+str(dump)+'}))'
-              r=subprocess.run([str(opt),'--mlir-disable-threading','--pass-pipeline='+pipeline,str(p)],capture_output=True,text=True,timeout=90)
-              (out/(name+'.serialized.mlir')).write_text(r.stdout)
-              (out/(name+'.stderr')).write_text(r.stderr)
-              files=[dict(name=str(q.relative_to(out)),size=q.stat().st_size,sha256=hashlib.sha256(q.read_bytes()).hexdigest(),spirv_magic=q.read_bytes()[:4].hex()=='03022307') for q in dump.rglob('*') if q.is_file()]
-              row=dict(case=name,exit=r.returncode,hal_binary='hal.executable.binary' in r.stdout,files=files)
-              rows.append(row)
-              print('NATIVE_SERIALIZATION',json.dumps(row),r.stderr[-4000:],flush=True)
-          (out/'serialization-summary.json').write_text(json.dumps(rows,indent=2))
-          assert all(r['exit']==0 and r['hal_binary'] for r in rows),rows
-          PY
-      - name: Retain probe evidence
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends spirv-tools mesa-vulkan-drivers vulkan-tools libvulkan-dev
+          cd "$RUNNER_TEMP/validation"
+          spirv-val --version
+          failed=0
+          for f in *.spv; do
+            spirv-dis "$f" -o "$f.spvasm"
+            cat "$f.spvasm"
+            if spirv-val --target-env vulkan1.1 "$f" >"$f.validation.txt" 2>&1; then
+              echo "$f Vulkan 1.1 validation PASS" | tee -a "$f.validation.txt"
+            else
+              failed=1
+              cat "$f.validation.txt"
+            fi
+          done
+          ls /usr/share/vulkan/icd.d/
+          export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          if vulkaninfo --summary >vulkan-summary.txt 2>&1; then cat vulkan-summary.txt; else cat vulkan-summary.txt; fi
+          exit "$failed"
+      - name: Retain validation evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: iree-mixed-width-evidence
-          path: ${{ runner.temp }}/mixed-evidence/
+          path: ${{ runner.temp }}/validation/
           retention-days: 3
           if-no-files-found: warn

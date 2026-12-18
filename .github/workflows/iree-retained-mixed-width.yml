@@ -1,4 +1,4 @@
-name: IREE retained candidate native target-version discriminator
+name: Standalone MLIR SPIR-V VCE entrypoint discriminator
 on:
   push:
     branches: [upstream/iree-vulkan-build-preflight]
@@ -8,7 +8,7 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 8
     steps:
       - name: Recover exact candidate artifact (no rebuild)
         env:
@@ -33,70 +33,89 @@ jobs:
           printf 'LD_LIBRARY_PATH=%s\n' "$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
           ldd candidate/tools/iree-opt
           candidate/tools/iree-opt --version
-      - name: Compare native compiler target versions and execute validated binaries
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Isolate VCE from IREE packing and HAL
         shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          gh run download 50363111423 --repo tmsteph/test --name iree-mixed-width-evidence --dir previous
-          gh run download 50383347667 --repo tmsteph/test --name iree-mixed-width-evidence --dir oracle-evidence
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends spirv-tools mesa-vulkan-drivers vulkan-tools libvulkan-dev
-          export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
-          test -r "$VK_DRIVER_FILES"
           mkdir mixed-evidence
-          test -s oracle-evidence/oracle.c
-          cc -std=c11 -Wall -Wextra -O2 oracle-evidence/oracle.c -lvulkan -o oracle
+          sudo apt-get update -qq
+          # Prefer latest distro-provided standalone upstream MLIR tools.
+          pkg=""
+          for v in 22 21 20 19; do
+            if apt-cache show "mlir-$v-tools" >/dev/null 2>&1 && apt-cache show "mlir-$v-tools" | grep -q '^Package:'; then pkg="mlir-$v-tools"; break; fi
+          done
+          echo "Independent tool package: $pkg"
+          if [ -n "$pkg" ]; then
+            sudo apt-get install -y --no-install-recommends "$pkg" spirv-tools
+          else
+            sudo apt-get install -y --no-install-recommends spirv-tools
+          fi
+          cat >mixed-evidence/base.mlir <<'MLIR'
+          module {
+            spirv.module Logical GLSL450 attributes {
+              spirv.target_env = #spirv.target_env<#spirv.vce<v1.6, [Shader], []>, #spirv.resource_limits<>>
+            } {
+              spirv.GlobalVariable @shared : !spirv.ptr<i32, Workgroup>
+              spirv.func @main() "None" {
+                %p = spirv.mlir.addressof @shared : !spirv.ptr<i32, Workgroup>
+                %v = spirv.Constant 1 : i32
+                spirv.Store "Workgroup" %p, %v : i32
+                spirv.Return
+              }
+              spirv.EntryPoint "GLCompute" @main, @shared
+              spirv.ExecutionMode @main "LocalSize", 1, 1, 1
+            }
+          }
+          MLIR
+          export MLIR_PKG="$pkg"
           python3 - <<'PY'
-          import pathlib, subprocess, json, hashlib, struct
+          import os, pathlib, subprocess, json, re, shutil
           root=pathlib.Path.cwd()
           out=root/'mixed-evidence'
-          opt=root/'candidate/tools/iree-opt'
-          pipeline='builtin.module(hal.executable(hal.executable.variant(builtin.module(iree-codegen-linalg-to-spirv-pipeline))))'
-          rows=[]
-          def run(args, label):
-              r=subprocess.run([str(x) for x in args],capture_output=True,text=True,timeout=90)
+          base=(out/'base.mlir').read_text()
+          def run(args,label):
+              r=subprocess.run([str(a) for a in args],capture_output=True,text=True,timeout=60)
               (out/(label+'.stdout')).write_text(r.stdout)
               (out/(label+'.stderr')).write_text(r.stderr)
-              if r.returncode: print(label,r.returncode,r.stderr[-2500:],flush=True)
+              print(label, 'exit',r.returncode,(r.stdout+r.stderr)[-1800:],flush=True)
               return r
-          for version,env in [('1.3','vulkan1.1'),('1.6','vulkan1.3')]:
-              for name,count in [('i32-2-3',3),('i32-2-4',4)]:
-                  label=name+'-v'+version
-                  src=(root/'previous'/(name+'.wrapped.mlir')).read_text()
-                  assert 'spirv:v1.6' in src
-                  # Change only synthetic target version before native lowering.
+          pkg=os.environ['MLIR_PKG']
+          tools=[('retained',root/'candidate/tools/iree-opt',None)]
+          if pkg:
+              v=pkg.split('-')[1]
+              tools.append(('standalone',pathlib.Path('/usr/lib/llvm-'+v+'/bin/mlir-opt'),pathlib.Path('/usr/lib/llvm-'+v+'/bin/mlir-translate')))
+          rows=[]
+          for name,opt,translate in tools:
+              run([opt,'--version'],name+'-version')
+              for case,src in [('listed',base),('unlisted',base.replace('@main, @shared','@main'))]:
+                  label=name+'-'+case
                   p=out/(label+'.mlir')
-                  p.write_text(src.replace('spirv:v1.6','spirv:v'+version))
-                  lower=run([opt,'--mlir-disable-threading','--pass-pipeline='+pipeline,p],label+'-lower')
-                  row=dict(case=name,target=version,lower=lower.returncode)
+                  p.write_text(src)
+                  r=run([opt,'--pass-pipeline=builtin.module(spirv.module(spirv-update-vce))',p],label+'-vce')
+                  row={'tool':name,'case':case,'exit':r.returncode}
                   rows.append(row)
-                  if lower.returncode: continue
-                  print('LOWERED_MODULE',label, [l.strip() for l in lower.stdout.splitlines() if 'spirv.module' in l or 'spirv.EntryPoint' in l],flush=True)
-                  dump=out/(label+'-binaries')
-                  dump.mkdir()
-                  ser='builtin.module(hal.executable(iree-hal-serialize-all-executables{dump-binaries-path='+str(dump)+'}))'
-                  serialized=run([opt,'--mlir-disable-threading','--pass-pipeline='+ser,out/(label+'-lower.stdout')],label+'-serialize')
-                  row['serialize']=serialized.returncode
-                  if serialized.returncode: continue
-                  bins=[q for q in dump.rglob('*') if q.is_file() and q.read_bytes()[:4]==bytes.fromhex('03022307')]
-                  assert len(bins)==1,(label,bins)
-                  raw=bins[0]
-                  blob=raw.read_bytes()
-                  row.update(binary_version=hex(struct.unpack_from('<I',blob,4)[0]),sha256=hashlib.sha256(blob).hexdigest(),size=len(blob))
-                  v=run(['spirv-val','--target-env',env,raw],label+'-validate')
-                  row['validate']=v.returncode
-                  if v.returncode==0:
-                      # No edits to emitted binary. CPU Vulkan oracle reuses prior harness.
-                      rt=run([root/'oracle',raw,count],label+'-runtime')
-                      row['runtime']=rt.returncode
-                      print(rt.stdout,flush=True)
-                  print('NATIVE_TARGET_RESULT',json.dumps(row),flush=True)
-          (out/'target-summary.json').write_text(json.dumps(rows,indent=2))
-          assert len(rows)==4
-          assert all(r.get('validate')==0 and r.get('runtime')==0 for r in rows if r['target']=='1.3'),rows
+                  if r.returncode: continue
+                  m=re.search(r'requires #spirv.vce<v([0-9.]+)',r.stdout)
+                  row['deduced_version']=m.group(1) if m else None
+                  if translate:
+                      # Serializer accepts a single spirv.module wrapped in builtin.module.
+                      q=out/(label+'-vce.stdout')
+                      b=out/(label+'.spv')
+                      sr=run([translate,'--serialize-spirv',q,'-o',b],label+'-serialize')
+                      row['serialize']=sr.returncode
+                      if not sr.returncode:
+                          row['validate']=run(['spirv-val','--target-env','vulkan1.3',b],label+'-validate').returncode
+                      # Positive version-only control; no other IR edits.
+                      if case=='listed' and row['deduced_version']:
+                          control=out/(label+'-v14.mlir')
+                          control.write_text(re.sub(r'(requires #spirv.vce<v)[0-9.]+',r'\g<1>1.4',r.stdout,count=1))
+                          cb=out/(label+'-v14.spv')
+                          cr=run([translate,'--serialize-spirv',control,'-o',cb],label+'-v14-serialize')
+                          if not cr.returncode: row['v14_control_validate']=run(['spirv-val','--target-env','vulkan1.3',cb],label+'-v14-validate').returncode
+          (out/'summary.json').write_text(json.dumps(rows,indent=2))
+          print('VCE_RESULTS',json.dumps(rows),flush=True)
+          assert any(r['exit']==0 for r in rows),rows
           PY
       - name: Retain probe evidence
         if: always()

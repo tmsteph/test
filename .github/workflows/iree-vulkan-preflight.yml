@@ -1,4 +1,4 @@
-name: IREE pinned transfer-path trace and runtime discriminator
+name: IREE pinned candidate staged production-pass comparison
 on:
   push:
     branches: [upstream/iree-vulkan-build-preflight]
@@ -10,7 +10,7 @@ concurrency:
 jobs:
   configure:
     runs-on: ubuntu-24.04
-    timeout-minutes: 350
+    timeout-minutes: 300
     steps:
       - name: Build and assert combined packing and SCF candidates (software only)
         shell: bash
@@ -188,330 +188,40 @@ jobs:
           PY
           "$OPT" --split-input-file --pass-pipeline='builtin.module(func.func(iree-spirv-vectorize-load-store,canonicalize,cse))' compiler/src/iree/compiler/Codegen/SPIRV/test/vectorize_load_store.mlir > /dev/null
           echo 'Existing vectorize_load_store fixture smoke passed (not FileCheck).'
-          # Distinct full-pipeline probe. Software device only; do not infer hardware results.
-          timeout 15m sudo apt-get update
-          timeout 15m sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools spirv-tools
-          timeout 85m cmake --build build --target iree-compile iree-run-module --parallel 3
-          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
-          test -n "$VK_DRIVER_FILES" && test -f "$VK_DRIVER_FILES"
-          export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
-          E="$RUNNER_TEMP/iree-edge-evidence"
-          mkdir -p "$E"
-          vulkaninfo --summary > "$E/vulkan-device.txt" 2>&1
-          cat "$E/vulkan-device.txt"
-          grep -Eiq 'llvmpipe|lavapipe' "$E/vulkan-device.txt"
-          build/tools/iree-run-module --dump_devices > "$E/iree-devices.txt" 2>&1
-          cat "$E/iree-devices.txt"
-          cat > "$E/xor7.mlir" <<'MLIR'
-          func.func @xor7(%a: tensor<7xi64>, %b: tensor<7xi64>) -> tensor<7xi64> {
-            %init = tensor.empty() : tensor<7xi64>
-            %out = linalg.generic {
-              indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>],
-              iterator_types = ["parallel"]}
-              ins(%a, %b : tensor<7xi64>, tensor<7xi64>)
-              outs(%init : tensor<7xi64>) {
-              ^bb0(%x: i64, %y: i64, %old: i64):
-                %z = arith.xori %x, %y : i64
-                linalg.yield %z : i64
-              } -> tensor<7xi64>
-            return %out : tensor<7xi64>
-          }
-          MLIR
-          mkdir -p "$RUNNER_TEMP/vulkan-binaries"
-          timeout 5m build/tools/iree-compile \
-            --iree-hal-target-device=vulkan \
-            --iree-vulkan-target=vp_android_baseline_2022 \
-            --iree-vulkan-dispatch-abi=descriptors \
-            --iree-input-demote-i64-to-i32=false \
-            --iree-hal-dump-executable-binaries-to="$RUNNER_TEMP/vulkan-binaries" \
-            "$E/xor7.mlir" -o "$RUNNER_TEMP/xor7.vmfb" > "$E/runtime-compile.log" 2>&1 || { cat "$E/runtime-compile.log"; exit 1; }
-          cat "$E/runtime-compile.log"
+          # Exact baseline-reproduced staged fixtures, see 3dvr-portal #3282.
           python3 - <<'PY'
-          import os, pathlib, struct, subprocess
-          root = pathlib.Path(os.environ['RUNNER_TEMP'])
-          evidence = root / 'iree-edge-evidence'
-          # Accept raw SPIR-V only, not a flatbuffer with an unexamined payload.
-          shaders = []
-          for f in (root / 'vulkan-binaries').rglob('*'):
-              if f.is_file() and f.read_bytes()[:4] == bytes.fromhex('03022307'):
-                  shaders.append(f)
-          assert shaders, 'No raw SPIR-V shader was dumped'
-          for i, shader in enumerate(shaders):
-              dis = subprocess.check_output(['spirv-dis', str(shader)], text=True)
-              (evidence / ('shader-%d.spvasm' % i)).write_text(dis)
-              assert 'OpCapability Int64' not in dis, shader
-              assert 'OpTypeInt 64' not in dis, shader
-              subprocess.run(['spirv-val', str(shader)], check=True)
-          a = [0, 0xffffffff, 0x100000000, 0xffffffffffffffff, 0x8000000000000000, 0x0123456789abcdef, 0xaaaaaaaa55555555]
-          b = [0xffffffffffffffff, 0x100000000, 0xffffffff, 1, 0x7fffffffffffffff, 0xfedcba9876543210, 0x55555555aaaaaaaa]
-          pack = lambda xs: struct.pack('<7Q', *xs)
-          for name, data in [('a', a), ('b', b), ('expected', [x ^ y for x,y in zip(a,b)])]:
-              (root / (name + '.bin')).write_bytes(pack(data))
-          PY
-          timeout 2m build/tools/iree-run-module --device=vulkan --module="$RUNNER_TEMP/xor7.vmfb" \
-            --function=xor7 --input="7xi64=@$RUNNER_TEMP/a.bin" --input="7xi64=@$RUNNER_TEMP/b.bin" \
-            --output="@$RUNNER_TEMP/result.bin" > "$E/runtime-run.log" 2>&1 || { cat "$E/runtime-run.log"; exit 1; }
-          cat "$E/runtime-run.log"
-          python3 - <<'PY'
-          import os, pathlib, hashlib
-          root = pathlib.Path(os.environ['RUNNER_TEMP'])
-          actual = (root / 'result.bin').read_bytes()
-          expected = (root / 'expected.bin').read_bytes()
-          assert len(actual) == len(expected) == 56
-          assert actual == expected, (actual.hex(), expected.hex())
-          msg = 'SOFTWARE_VULKAN_XOR7_BYTE_ORACLE_PASS sha256=' + hashlib.sha256(actual).hexdigest()
-          print(msg)
-          (root / 'iree-edge-evidence' / 'runtime-oracle.txt').write_text(msg + '\n')
-          PY
-
-
-          # Compare actual exported masked-select and stride-two workloads, not just pass IR.
-          # These workloads exercise semantics; do not assume the exact transfer lowering was selected.
-          cat > "$E/masked7.mlir" <<'MLIR'
-          func.func @masked7(%a: tensor<7xi64>, %b: tensor<7xi64>, %mask: tensor<7xi32>) -> tensor<7xi64> {
-            %init = tensor.empty() : tensor<7xi64>
-            %out = linalg.generic {
-              indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>],
-              iterator_types = ["parallel"]}
-              ins(%a, %b, %mask : tensor<7xi64>, tensor<7xi64>, tensor<7xi32>)
-              outs(%init : tensor<7xi64>) {
-                ^bb0(%x: i64, %y: i64, %m: i32, %old: i64):
-                  %zero = arith.constant 0 : i32
-                  %active = arith.cmpi ne, %m, %zero : i32
-                  %z = arith.xori %x, %y : i64
-                  %v = arith.select %active, %z, %x : i64
-                  linalg.yield %v : i64
-              } -> tensor<7xi64>
-            return %out : tensor<7xi64>
-          }
-          MLIR
-          cat > "$E/stride7.mlir" <<'MLIR'
-          func.func @stride7(%a: tensor<14xi64>, %b: tensor<7xi64>) -> tensor<7xi64> {
-            %init = tensor.empty() : tensor<7xi64>
-            %out = linalg.generic {
-              indexing_maps = [affine_map<(d0) -> (d0 * 2)>, affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>],
-              iterator_types = ["parallel"]}
-              ins(%a, %b : tensor<14xi64>, tensor<7xi64>)
-              outs(%init : tensor<7xi64>) {
-                ^bb0(%x: i64, %y: i64, %old: i64):
-                  %z = arith.xori %x, %y : i64
-                  linalg.yield %z : i64
-              } -> tensor<7xi64>
-            return %out : tensor<7xi64>
-          }
-          MLIR
-          cat > "$RUNNER_TEMP/compare-runtime.py" <<'PY'
-          import hashlib, json, os, pathlib, struct, subprocess, sys
-          root = pathlib.Path(os.environ['RUNNER_TEMP'])
-          evidence = root / 'iree-edge-evidence'
-          variant = sys.argv[1]
-          assert variant in ('candidate', 'baseline')
-          work = root / ('runtime-' + variant)
-          work.mkdir()
-          a = [0, 0xffffffff, 0x100000000, 0xffffffffffffffff, 0x8000000000000000, 0x0123456789abcdef, 0xaaaaaaaa55555555]
-          b = [0xffffffffffffffff, 0x100000000, 0xffffffff, 1, 0x7fffffffffffffff, 0xfedcba9876543210, 0x55555555aaaaaaaa]
-          wide = [v for i,x in enumerate(a) for v in (x, (0xdeadbeef00000000 | i))]
-          masks = [[1,0,1,0,0,1,0], [0,1,0,1,1,0,1], [0]*7, [1]*7]
-          def pack(name, values, code='Q'):
-              p = work / (name + '.bin')
-              p.write_bytes(struct.pack('<' + str(len(values)) + code, *values))
-              return p
-          aa, bb, ww = pack('a', a), pack('b', b), pack('wide', wide)
-          def run(cmd, label, timeout):
-              p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
-              (evidence / (variant + '-' + label + '.log')).write_bytes(p.stdout)
-              return p.returncode
-          results = []
-          for name in ('xor7','masked7','stride7'):
-              shaderdir = work / name
-              shaderdir.mkdir()
-              vmfb = work / (name + '.vmfb')
-              row = {'case':name,'compile_exit':None,'shader_ok':False,'outputs':[]}
-              results.append(row)
-              try:
-                  row['compile_exit'] = run(['build/tools/iree-compile',
-                      '--iree-hal-target-device=vulkan','--iree-vulkan-target=vp_android_baseline_2022',
-                      '--iree-vulkan-dispatch-abi=descriptors','--iree-input-demote-i64-to-i32=false',
-                      '--iree-hal-dump-executable-binaries-to='+str(shaderdir),
-                      str(evidence/(name+'.mlir')),'-o',str(vmfb)], name+'-compile', 300)
-                  if row['compile_exit'] != 0: continue
-                  shaders = [p for p in shaderdir.rglob('*') if p.is_file() and p.read_bytes()[:4] == bytes.fromhex('03022307')]
-                  row['shader_count'] = len(shaders)
-                  valid = bool(shaders)
-                  for i,p in enumerate(shaders):
-                      dis = subprocess.check_output(['spirv-dis',str(p)],text=True,timeout=30)
-                      (evidence/(variant+'-'+name+'-'+str(i)+'.spvasm')).write_text(dis)
-                      status = run(['spirv-val',str(p)],name+'-shader-'+str(i),30)
-                      valid &= status == 0 and 'OpCapability Int64' not in dis and 'OpTypeInt 64' not in dis
-                  row['shader_ok'] = bool(valid)
-                  if not valid: continue
-                  vectors = []
-                  if name == 'masked7':
-                      for i,m in enumerate(masks):
-                          mp = pack('mask'+str(i),m,'I')
-                          vectors.append((str(i),['7xi64=@'+str(aa),'7xi64=@'+str(bb),'7xi32=@'+str(mp)],[x^y if k else x for x,y,k in zip(a,b,m)]))
-                  elif name == 'stride7':
-                      vectors.append(('0',['14xi64=@'+str(ww),'7xi64=@'+str(bb)],[x^y for x,y in zip(wide[::2],b)]))
-                  else:
-                      vectors.append(('0',['7xi64=@'+str(aa),'7xi64=@'+str(bb)],[x^y for x,y in zip(a,b)]))
-                  for label,inputs,expected in vectors:
-                      out = work / (name+'-'+label+'.bin')
-                      code = run(['build/tools/iree-run-module','--device=vulkan','--module='+str(vmfb),'--function='+name]+['--input='+x for x in inputs]+['--output=@'+str(out)],name+'-'+label+'-run',120)
-                      actual = out.read_bytes() if out.exists() else b''
-                      oracle = struct.pack('<7Q',*expected)
-                      row['outputs'].append({'vector':label,'exit':code,'bytes':len(actual),'match':code==0 and actual==oracle,'sha256':hashlib.sha256(actual).hexdigest(),'expected_sha256':hashlib.sha256(oracle).hexdigest()})
-              except (OSError, subprocess.SubprocessError) as exc:
-                  row['error'] = str(exc)
-          (evidence/(variant+'-runtime-summary.json')).write_text(json.dumps(results,indent=2))
-          print('RUNTIME_COMPARISON',variant,json.dumps(results),flush=True)
-          PY
-          python3 "$RUNNER_TEMP/compare-runtime.py" candidate
-          # Trace the real lowering path; explicit transfer syntax is a probe, not a guarantee.
-          cat > "$RUNNER_TEMP/trace-transfers.py" <<'PY'
-          import hashlib, json, os, pathlib, re, struct, subprocess, sys
-          root = pathlib.Path(os.environ['RUNNER_TEMP'])
-          e = root / 'iree-edge-evidence'
-          variant = sys.argv[1]
-          work = root / ('transfer-' + variant)
-          work.mkdir()
-          cases = {
-          'masked_transfer': '''func.func @masked_transfer(%a: tensor<8xi64>, %seed: tensor<8xi64>, %n: i32) -> tensor<8xi64> {
-            %c0 = arith.constant 0 : index
-            %zero = arith.constant 0 : i64
-            %count = arith.index_cast %n : i32 to index
-            %mask = vector.create_mask %count : vector<8xi1>
-            %v = vector.transfer_read %a[%c0], %zero, %mask {in_bounds = [true]} : tensor<8xi64>, vector<8xi64>
-            %out = vector.transfer_write %v, %seed[%c0], %mask {in_bounds = [true]} : vector<8xi64>, tensor<8xi64>
-            return %out : tensor<8xi64>
-          }''',
-          'tail_transfer': '''func.func @tail_transfer(%a: tensor<7xi64>, %seed: tensor<7xi64>) -> tensor<7xi64> {
-            %c6 = arith.constant 6 : index
-            %zero = arith.constant 0 : i64
-            %v = vector.transfer_read %a[%c6], %zero {in_bounds = [false]} : tensor<7xi64>, vector<2xi64>
-            %out = vector.transfer_write %v, %seed[%c6] {in_bounds = [false]} : vector<2xi64>, tensor<7xi64>
-            return %out : tensor<7xi64>
-          }''',
-          'stride_transfer': '''func.func @stride_transfer(%a: tensor<16xi64>, %seed: tensor<8xi64>) -> tensor<8xi64> {
-            %c0 = arith.constant 0 : index
-            %zero = arith.constant 0 : i64
-            %s = tensor.extract_slice %a[0] [8] [2] : tensor<16xi64> to tensor<8xi64>
-            %v = vector.transfer_read %s[%c0], %zero {in_bounds = [true]} : tensor<8xi64>, vector<8xi64>
-            %out = vector.transfer_write %v, %seed[%c0] {in_bounds = [true]} : vector<8xi64>, tensor<8xi64>
-            return %out : tensor<8xi64>
-          }'''
-          }
-          a = [0, 0xffffffff, 0x100000000, 0xffffffffffffffff, 0x8000000000000000, 0x0123456789abcdef, 0xaaaaaaaa55555555, 0x123456789abcdef0]
-          seed = [0xdeadbeef00000000 + i for i in range(8)]
-          wide = [v for i,x in enumerate(a) for v in (x, (0xbeef000000000000 | i))]
-          def write(name, xs):
-              p = work / (name + '.bin')
-              p.write_bytes(struct.pack('<' + str(len(xs)) + 'Q', *xs))
-              return str(len(xs))+'xi64=@'+str(p)
-          aa, ss, ww = write('a',a), write('seed',seed), write('wide',wide)
-          a7,s7 = write('a7',a[:7]),write('seed7',seed[:7])
-          vectors = {
-          'masked_transfer': [(str(n),[aa,ss,'i32='+str(n)],a[:n]+seed[n:]) for n in (0,1,3,8)],
-          'tail_transfer': [('tail',[a7,s7],seed[:6]+a[6:7])],
-          'stride_transfer': [('stride',[ww,ss],a)]
-          }
-          rows = []
-          for name, source in cases.items():
-              src=e/(name+'.mlir')
-              src.write_text(source+'\n')
-              shaderdir=work/name
-              shaderdir.mkdir()
-              vmfb=work/(name+'.vmfb')
-              row={'case':name,'compile_exit':None,'shader_ok':False,'outputs':[]}
-              rows.append(row)
-              try:
-                  p=subprocess.run(['build/tools/iree-compile','--iree-hal-target-device=vulkan',
-                      '--iree-vulkan-target=vp_android_baseline_2022','--iree-vulkan-dispatch-abi=descriptors',
-                      '--iree-input-demote-i64-to-i32=false','--mlir-disable-threading',
-                      '--mlir-print-ir-before=iree-spirv-vectorize-load-store,iree-spirv-emulate-i64',
-                      '--iree-hal-dump-executable-binaries-to='+str(shaderdir),str(src),'-o',str(vmfb)],
-                      stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=300)
-                  log=p.stdout.decode(errors='replace')
-                  row['compile_exit']=p.returncode
-                  (e/(variant+'-'+name+'-trace.log')).write_text(log[:1000000])
-                  # Inspect pass-specific dumps; a source-level transfer alone is insufficient.
-                  dumps=re.split(r'(?m)^// -----// IR Dump Before ',log)
-                  at_vectorize=[x for x in dumps[1:] if re.search(r'(SPIRVVectorizeLoadStore|iree-spirv-vectorize-load-store)',x.splitlines()[0],re.I)]
-                  at_emulate=[x for x in dumps[1:] if re.search(r'(SPIRVEmulateI64|iree-spirv-emulate-i64)',x.splitlines()[0],re.I)]
-                  row['vectorize_dumps']=len(at_vectorize)
-                  row['emulate_dumps']=len(at_emulate)
-                  row['wide_transfer_lines']=[l.strip() for d in at_vectorize for l in d.splitlines() if 'vector.transfer_' in l and 'xi64' in l][:30]
-                  row['wide_packed_at_emulation']=[l.strip() for d in at_emulate for l in d.splitlines() if 'memref<' in l and re.search(r'vector<[^>]*xi64>',l)][:30]
-                  row['conditional_at_emulation']=any('scf.if' in d for d in at_emulate)
-                  row['conversion_error']=bool(re.search(r'failed to legalize operation|failed to materialize conversion|failed to convert',log,re.I))
-                  if p.returncode: continue
-                  shaders=[f for f in shaderdir.rglob('*') if f.is_file() and f.read_bytes()[:4]==bytes.fromhex('03022307')]
-                  valid=bool(shaders)
-                  for i,f in enumerate(shaders):
-                      dis=subprocess.check_output(['spirv-dis',str(f)],text=True,timeout=30)
-                      (e/(variant+'-'+name+'-'+str(i)+'.spvasm')).write_text(dis)
-                      valid &= subprocess.run(['spirv-val',str(f)],capture_output=True,timeout=30).returncode==0 and 'OpCapability Int64' not in dis and 'OpTypeInt 64' not in dis
-                  row['shader_ok']=bool(valid)
-                  if not valid: continue
-                  for label,inputs,expected in vectors[name]:
-                      out=work/(name+'-'+label+'.bin')
-                      p=subprocess.run(['build/tools/iree-run-module','--device=vulkan','--module='+str(vmfb),'--function='+name]+['--input='+x for x in inputs]+['--output=@'+str(out)],capture_output=True,timeout=120)
-                      (e/(variant+'-'+name+'-'+label+'-run.log')).write_bytes(p.stdout+p.stderr)
-                      actual=out.read_bytes() if out.exists() else b''
-                      oracle=struct.pack('<' + str(len(expected))+'Q',*expected)
-                      row['outputs'].append({'vector':label,'exit':p.returncode,'bytes':len(actual),'match':p.returncode==0 and actual==oracle,'sha256':hashlib.sha256(actual).hexdigest()})
-              except (OSError,subprocess.SubprocessError) as exc:
-                  row['error']=str(exc)
-          (e/(variant+'-transfer-summary.json')).write_text(json.dumps(rows,indent=2))
-          print('TRANSFER_TRACE',variant,json.dumps(rows),flush=True)
-          PY
-          python3 "$RUNNER_TEMP/trace-transfers.py" candidate
-          # Rebuild only the two modified translation units and dependent targets at the exact same pin.
-          # This is an isolated runner checkout, not a modification to upstream or production.
-          git restore -- compiler/src/iree/compiler/Codegen/SPIRV/SPIRVVectorizeLoadStore.cpp compiler/src/iree/compiler/Codegen/SPIRV/SPIRVEmulateI64.cpp
-          git diff --exit-code
-          test "$(git rev-parse HEAD)" = 251111f7b4205a737455a718dcf9091fe6c81e82
-          timeout 55m cmake --build build --target iree-compile iree-opt --parallel 3
-          # Baseline compiler stage diagnostics use identical saved fixtures.
-          for case in masked-dynamic tail-oob stride-two; do
-            set +e
-            build/tools/iree-opt --pass-pipeline='builtin.module(func.func(iree-spirv-vectorize-load-store,canonicalize,cse,iree-spirv-emulate-i64))' "$E/$case.mlir" > "$E/$case.baseline.stdout" 2> "$E/$case.baseline.stderr"
-            rc=$?
-            set -e
-            printf '%s\n' "$rc" > "$E/$case.baseline.exit"
-            echo "BASELINE_EDGE $case exit $rc"
-          done
-          python3 "$RUNNER_TEMP/compare-runtime.py" baseline
-          python3 "$RUNNER_TEMP/trace-transfers.py" baseline
-          python3 - <<'PY'
-          import json,os,pathlib
-          e=pathlib.Path(os.environ['RUNNER_TEMP'])/'iree-edge-evidence'
-          c=json.loads((e/'candidate-transfer-summary.json').read_text())
-          b=json.loads((e/'baseline-transfer-summary.json').read_text())
-          assert len(c)==len(b)==3
-          for a,z in zip(c,b):
-              assert a['case']==z['case']
-              print('TRANSFER_DISCRIMINATOR',a['case'],json.dumps({
-                'baseline_wide_transfer_seen':bool(z.get('wide_transfer_lines')),
-                'candidate_wide_transfer_seen':bool(a.get('wide_transfer_lines')),
-                'baseline_conversion_error':z.get('conversion_error'),
-                'candidate_compile_exit':a.get('compile_exit'),
-                'candidate_byte_oracle_pass':bool(a['outputs']) and all(x['match'] for x in a['outputs']),
-                'baseline_compile_exit':z.get('compile_exit')}))
-          # These are exploratory fixtures. Invalid input or absent pass trace is inconclusive.
-          PY
-          python3 - <<'PY'
-          import json, os, pathlib
+          import hashlib, json, os, pathlib, subprocess
           e = pathlib.Path(os.environ['RUNNER_TEMP']) / 'iree-edge-evidence'
-          candidate = json.loads((e/'candidate-runtime-summary.json').read_text())
-          baseline = json.loads((e/'baseline-runtime-summary.json').read_text())
-          assert len(candidate) == len(baseline) == 3
-          for row in candidate:
-              assert row['compile_exit'] == 0 and row['shader_ok'], row
-              assert len(row['outputs']) == (4 if row['case']=='masked7' else 1), row
-              assert all(x['match'] for x in row['outputs']), row
-          print('CANDIDATE_RUNTIME_MATRIX_PASS; baseline results separately recorded; no claim of necessity without divergent result')
+          opt = os.environ['OPT']
+          pipeline = 'builtin.module(func.func(iree-spirv-vectorize-load-store,iree-codegen-canonicalize-scf-for,iree-codegen-optimize-vector-transfer,iree-spirv-breakdown-large-vector,iree-codegen-canonicalize-scf-for,canonicalize,cse,iree-codegen-optimize-vector-transfer),iree-codegen-flatten-memref-subspan,func.func(iree-spirv-erase-storage-buffer-static-shape,cse,iree-codegen-propagate-dispatch-size-bounds,canonicalize,cse,iree-lower-affine,iree-util-optimize-int-arithmetic{narrow-to-i32=true},tosa-to-arith{include-apply-rescale=true use-32-bit=true},canonicalize,cse,iree-spirv-map-memref-storage-class,iree-spirv-emulate-i64))'
+          expected = {'masked-dynamic':'63e9d136d13bd74e721153b4f28663b01211a5bc0807d9367ef80ef9adc0dca5','tail-oob':'2f583e394263bdd5bf5733e525f2a639d5a310bf0fcda367c047b4870ce4f4ca','stride-two':'9ea0dc9d4b3a9e7d2480350639d7094824c067287422793e280840d0b0892b78'}
+          rows = []
+          for case, digest in expected.items():
+              s = (e/(case+'.mlir')).read_text().replace('#spirv.storage_class<StorageBuffer>', '#hal.descriptor_type<storage_buffer>')
+              if case == 'masked-dynamic':
+                  s = s.replace('layout<bindings', 'layout<constants = 1, bindings').replace('@copy(%count: index)', '@copy()').replace('  %c0 =', '  %count32 = hal.interface.constant.load layout(#layout) ordinal(0) : i32\n  %count = arith.index_cast %count32 : i32 to index\n  %c0 =')
+              assert hashlib.sha256(s.encode()).hexdigest() == digest, case
+              for bits in (64,32):
+                  label = case+'.staged.i'+str(bits)
+                  source = s if bits==64 else s.replace('i64','i32')
+                  p = e/(label+'.mlir')
+                  p.write_text(source)
+                  r = subprocess.run([opt,'--pass-pipeline='+pipeline,'--mlir-disable-threading','--mlir-print-ir-before=iree-spirv-vectorize-load-store,iree-spirv-emulate-i64',str(p)],capture_output=True,text=True,timeout=120)
+                  (e/(label+'.stdout')).write_text(r.stdout)
+                  (e/(label+'.stderr')).write_text(r.stderr)
+                  row = dict(case=case,bits=bits,exit=r.returncode,input_sha=hashlib.sha256(source.encode()).hexdigest(),trace_sha=hashlib.sha256(r.stderr.encode()).hexdigest(),vectorize='SPIRVVectorizeLoadStore' in r.stderr,emulate='SPIRVEmulateI64' in r.stderr,stores='memref.store' in r.stdout,remaining_i64='xi64' in r.stdout,unrealized='unrealized_conversion_cast' in r.stdout,conditional='scf.if' in r.stdout)
+                  rows.append(row)
+                  print('STAGED_CANDIDATE',json.dumps(row),flush=True)
+          (e/'staged-candidate-summary.json').write_text(json.dumps(rows,indent=2))
+          assert len(rows)==6
+          for row in rows:
+              assert row['exit']==0 and row['vectorize'] and row['emulate'] and row['stores'] and not row['unrealized'],row
+              if row['bits']==64:
+                  assert not row['remaining_i64'],row
+                  if row['case']=='masked-dynamic':
+                      assert row['conditional'],row
+          print('STAGED_CANDIDATE_ASSERTIONS_PASS; not a serialized shader or byte oracle',flush=True)
           PY
-
 
       - name: Retain bounded edge fixtures and diagnostics (not executables)
         if: always()

@@ -42,7 +42,7 @@ jobs:
               p=out/(case+'.mlir')
               p.write_text('\n'.join(lines[1:-1])+'\n')
               b=out/(case+'.spv')
-              r=run([translate,'--serialize-spirv',p,'-o',b],case+'-serialize')
+              r=run([translate,'--no-implicit-module','--serialize-spirv',p,'-o',b],case+'-serialize')
               row={'case':case,'serialize':r.returncode}
               rows.append(row)
               if not r.returncode:

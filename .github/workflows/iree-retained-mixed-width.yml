@@ -1,4 +1,4 @@
-name: Current standalone LLVM SPIR-V VCE regression probe
+name: Nightly standalone LLVM SPIR-V VCE regression probe
 on:
   push:
     branches: [upstream/iree-vulkan-build-preflight]
@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: Reuse exact independent fixture and install official signed MLIR 23
+      - name: Reuse exact independent fixture and install official signed MLIR 24
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -23,10 +23,10 @@ jobs:
           fingerprint=$(gpg --show-keys --with-colons llvm.asc | awk -F: '$1=="fpr" {print $10; exit}')
           test "$fingerprint" = 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
           sudo install -m 0644 llvm.asc /usr/share/keyrings/llvm-probe.asc
-          echo 'deb [signed-by=/usr/share/keyrings/llvm-probe.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' | sudo tee /etc/apt/sources.list.d/llvm-probe.list
+          echo 'deb [signed-by=/usr/share/keyrings/llvm-probe.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-24 main' | sudo tee /etc/apt/sources.list.d/llvm-probe.list
           sudo apt-get -o Acquire::Retries=1 -o Acquire::https::Timeout=30 update -qq
-          sudo apt-get install -y --no-install-recommends mlir-23-tools spirv-tools
-          dpkg-query -W mlir-23-tools spirv-tools | tee mixed-evidence/packages.txt
+          sudo apt-get install -y --no-install-recommends mlir-24-tools spirv-tools
+          dpkg-query -W mlir-24-tools spirv-tools | tee mixed-evidence/packages.txt
       - name: Deduce serialize and validate three controls
         run: |
           set -euo pipefail
@@ -35,8 +35,8 @@ jobs:
           import pathlib, subprocess, re, json, struct
           out=pathlib.Path('mixed-evidence')
           base=(out/'base.mlir').read_text()
-          opt='/usr/lib/llvm-23/bin/mlir-opt'
-          translate='/usr/lib/llvm-23/bin/mlir-translate'
+          opt='/usr/lib/llvm-24/bin/mlir-opt'
+          translate='/usr/lib/llvm-24/bin/mlir-translate'
           def run(args,label):
               r=subprocess.run([str(a) for a in args],capture_output=True,text=True,timeout=60)
               (out/(label+'.stdout')).write_text(r.stdout)
